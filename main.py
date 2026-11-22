@@ -42,6 +42,8 @@ INITIAL_ADMINS = [
     "gorvov2003@gmail.com"
 ]
 
+DEEPSEEK_DAILY_LIMIT = 10
+
 def init_db():
     try:
         conn = get_db_connection()
@@ -52,9 +54,13 @@ def init_db():
                 status TEXT DEFAULT 'free',
                 requests_count INTEGER DEFAULT 0,
                 last_reset_date TEXT DEFAULT '',
+                deepseek_requests_count INTEGER DEFAULT 0,
+                deepseek_last_reset_date TEXT DEFAULT '',
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deepseek_requests_count INTEGER DEFAULT 0")
+        cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deepseek_last_reset_date TEXT DEFAULT ''")
         
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS tickets (
@@ -160,6 +166,10 @@ def get_api_keys():
     ]
     return [k.strip() for k in keys if k and k.strip()]
 
+def get_deepseek_api_key() -> Optional[str]:
+    key = os.getenv("DEEPSEEK_API_KEY") or os.getenv("DEEPSEEK_KEY")
+    return key.strip() if key and key.strip() else None
+
 def get_gemini_client(api_key: str):
     return genai.Client(api_key=api_key)
 
@@ -227,6 +237,54 @@ def get_gemini_response(prompt: str, persona: str = "default", file_bytes: Optio
             continue
 
     raise HTTPException(status_code=500, detail=f"Ошибка генерации ИИ: {last_error}")
+
+async def get_deepseek_response(prompt: str, persona: str = "default", ds_mode: str = "chat") -> str:
+    api_key = get_deepseek_api_key()
+    if not api_key:
+        raise HTTPException(
+            status_code=500,
+            detail="Ключ DeepSeek не найден. Добавьте переменную окружения DEEPSEEK_API_KEY."
+        )
+
+    model_name = "deepseek-reasoner" if ds_mode == "reasoner" else "deepseek-chat"
+    system_instruction = PERSONA_INSTRUCTIONS.get(persona, PERSONA_INSTRUCTIONS["default"])
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+
+    payload = {
+        "model": model_name,
+        "messages": [
+            {"role": "system", "content": system_instruction},
+            {"role": "user", "content": prompt or "Привет!"}
+        ],
+        "stream": False
+    }
+
+    async with httpx.AsyncClient(timeout=90.0) as client:
+        res = await client.post("https://api.deepseek.com/chat/completions", headers=headers, json=payload)
+        if res.status_code != 200:
+            try:
+                err_json = res.json()
+                err_msg = err_json.get("error", {}).get("message") or res.text
+            except Exception:
+                err_msg = res.text
+            raise HTTPException(status_code=500, detail=f"Ошибка DeepSeek API: {err_msg}")
+
+        data = res.json()
+        choices = data.get("choices", [])
+        if not choices:
+            raise HTTPException(status_code=500, detail="Пустой ответ от DeepSeek API.")
+
+        msg = choices[0].get("message", {})
+        reasoning = (msg.get("reasoning_content") or "").strip()
+        content = (msg.get("content") or "").strip()
+
+        if reasoning and content:
+            return f"<details style='margin-bottom:12px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.25); border-radius:10px; padding:10px 12px;'><summary style='cursor:pointer; color:#7dd3fc; font-weight:700;'>🧠 Ход рассуждений DeepSeek</summary><div style='margin-top:8px; color:#cbd5e1; font-size:12.5px; white-space:pre-wrap;'>{reasoning}</div></details>\n\n{content}"
+        return content or reasoning or "Пустой ответ."
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
@@ -325,20 +383,38 @@ def logout(request: Request):
 def status_check(request: Request):
     user_email = request.session.get("user_email")
     status = get_user_status(user_email)
+    is_super_admin = bool(user_email and user_email.lower() == SUPER_ADMIN)
     requests_used = 0
-    if user_email and status == "free":
-        today = time.strftime("%Y-%m-%d")
+    deepseek_used = 0
+    today = time.strftime("%Y-%m-%d")
+
+    if user_email:
         conn = get_db_connection()
         cursor = conn.cursor()
-        cursor.execute("SELECT requests_count, last_reset_date FROM users WHERE email = %s", (user_email.lower(),))
+        cursor.execute(
+            "SELECT requests_count, last_reset_date, deepseek_requests_count, deepseek_last_reset_date FROM users WHERE email = %s",
+            (user_email.lower(),)
+        )
         row = cursor.fetchone()
-        if row and row[1] == today:
-            requests_used = row[0]
+        if row:
+            if status == "free" and row[1] == today:
+                requests_used = row[0] or 0
+            if row[3] == today:
+                deepseek_used = row[2] or 0
         cursor.close()
         conn.close()
-    elif not user_email:
+    else:
         requests_used = int(request.cookies.get("guest_requests", "0"))
-    return {"status": status, "email": user_email, "requests_used": requests_used}
+        deepseek_used = int(request.cookies.get("guest_deepseek_requests", "0"))
+
+    return {
+        "status": status,
+        "email": user_email,
+        "is_super_admin": is_super_admin,
+        "requests_used": requests_used,
+        "deepseek_used": deepseek_used,
+        "deepseek_limit": DEEPSEEK_DAILY_LIMIT
+    }
 
 @app.get("/api/admin/users")
 def admin_get_users(request: Request):
@@ -424,7 +500,7 @@ async def admin_decide_vip_request(request: Request):
     
     body = await request.json()
     req_id = body.get("request_id")
-    action = body.get("action") # 'approve' or 'reject'
+    action = body.get("action")
     
     if action not in ["approve", "reject"]:
         raise HTTPException(status_code=400, detail="Неверное действие.")
@@ -550,46 +626,96 @@ async def chat_endpoint(
     request: Request,
     prompt: str = Form(""),
     persona: str = Form("default"),
+    provider: str = Form("gemini"),
+    ds_mode: str = Form("chat"),
     file: Optional[UploadFile] = File(None)
 ):
     try:
+        provider_clean = (provider or "gemini").lower()
+        if provider_clean not in ("gemini", "deepseek"):
+            provider_clean = "gemini"
+
+        ds_mode_clean = (ds_mode or "chat").lower()
+        if ds_mode_clean not in ("chat", "reasoner"):
+            ds_mode_clean = "chat"
+
         user_email = request.session.get("user_email")
+        clean_email = (user_email or "").lower()
+        is_super_admin = (clean_email == SUPER_ADMIN)
         status = get_user_status(user_email)
 
         if status == "banned":
             raise HTTPException(status_code=403, detail="Ваш аккаунт заблокирован администратором.")
 
-        if not user_email:
-            guest_count = int(request.cookies.get("guest_requests", "0"))
-            if guest_count >= 10:
-                raise HTTPException(status_code=403, detail="Лимит гостя исчерпан (10 запросов). Войдите через Google.")
+        if provider_clean == "deepseek":
             if file:
-                raise HTTPException(status_code=403, detail="Гости не могут отправлять файлы.")
-        elif status == "free":
-            if file:
-                raise HTTPException(status_code=403, detail="Отправка файлов и фото доступна только VIP-пользователям.")
+                raise HTTPException(status_code=400, detail="DeepSeek текстовая модель не принимает изображения напрямую.")
+            if not is_super_admin:
+                if not user_email:
+                    guest_ds_count = int(request.cookies.get("guest_deepseek_requests", "0"))
+                    if guest_ds_count >= DEEPSEEK_DAILY_LIMIT:
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"Лимит запросов к DeepSeek исчерпан ({DEEPSEEK_DAILY_LIMIT}). Войдите через Google."
+                        )
+                else:
+                    today = time.strftime("%Y-%m-%d")
+                    conn = get_db_connection()
+                    cursor = conn.cursor()
+                    cursor.execute(
+                        "SELECT deepseek_requests_count, deepseek_last_reset_date FROM users WHERE email = %s",
+                        (clean_email,)
+                    )
+                    row = cursor.fetchone()
+                    ds_count, ds_date = (row[0] or 0, row[1] or "") if row else (0, "")
+                    if ds_date != today:
+                        ds_count = 0
+                    if ds_count >= DEEPSEEK_DAILY_LIMIT:
+                        cursor.close()
+                        conn.close()
+                        raise HTTPException(
+                            status_code=403,
+                            detail=f"Исчерпан суточный лимит запросов к DeepSeek ({DEEPSEEK_DAILY_LIMIT} на пользователя)."
+                        )
+                    cursor.execute(
+                        "UPDATE users SET deepseek_requests_count = %s, deepseek_last_reset_date = %s WHERE email = %s",
+                        (ds_count + 1, today, clean_email)
+                    )
+                    conn.commit()
+                    cursor.close()
+                    conn.close()
+        else:
+            if not user_email:
+                guest_count = int(request.cookies.get("guest_requests", "0"))
+                if guest_count >= 10:
+                    raise HTTPException(status_code=403, detail="Лимит гостя исчерпан (10 запросов). Войдите через Google.")
+                if file:
+                    raise HTTPException(status_code=403, detail="Гости не могут отправлять файлы.")
+            elif status == "free":
+                if file:
+                    raise HTTPException(status_code=403, detail="Отправка файлов и фото доступна только VIP-пользователям.")
 
-            today = time.strftime("%Y-%m-%d")
-            conn = get_db_connection()
-            cursor = conn.cursor()
-            cursor.execute("SELECT requests_count, last_reset_date FROM users WHERE email = %s", (user_email.lower(),))
-            row = cursor.fetchone()
-            req_count, last_date = (row[0], row[1]) if row else (0, "")
-            
-            if last_date != today:
-                req_count = 0
-                cursor.execute("UPDATE users SET requests_count = 0, last_reset_date = %s WHERE email = %s", (today, user_email.lower()))
-                conn.commit()
+                today = time.strftime("%Y-%m-%d")
+                conn = get_db_connection()
+                cursor = conn.cursor()
+                cursor.execute("SELECT requests_count, last_reset_date FROM users WHERE email = %s", (clean_email,))
+                row = cursor.fetchone()
+                req_count, last_date = (row[0], row[1]) if row else (0, "")
                 
-            if req_count >= 50:
+                if last_date != today:
+                    req_count = 0
+                    cursor.execute("UPDATE users SET requests_count = 0, last_reset_date = %s WHERE email = %s", (today, clean_email))
+                    conn.commit()
+                    
+                if req_count >= 50:
+                    cursor.close()
+                    conn.close()
+                    raise HTTPException(status_code=403, detail="Исчерпан суточный лимит (50 запросов) для Free.")
+                    
+                cursor.execute("UPDATE users SET requests_count = %s WHERE email = %s", (req_count + 1, clean_email))
+                conn.commit()
                 cursor.close()
                 conn.close()
-                raise HTTPException(status_code=403, detail="Исчерпан суточный лимит (50 запросов) для Free.")
-                
-            cursor.execute("UPDATE users SET requests_count = %s WHERE email = %s", (req_count + 1, user_email.lower()))
-            conn.commit()
-            cursor.close()
-            conn.close()
 
         if not prompt.strip() and not file:
             raise HTTPException(status_code=400, detail="Запрос или файл обязателен")
@@ -597,12 +723,20 @@ async def chat_endpoint(
         file_bytes = await file.read() if file else None
         mime_type = file.content_type if file else None
 
-        answer = get_gemini_response(prompt, persona, file_bytes, mime_type)
-        json_resp = JSONResponse(content={"response": answer})
+        if provider_clean == "deepseek":
+            answer = await get_deepseek_response(prompt, persona, ds_mode_clean)
+        else:
+            answer = get_gemini_response(prompt, persona, file_bytes, mime_type)
+
+        json_resp = JSONResponse(content={"response": answer, "provider": provider_clean})
 
         if not user_email:
-            guest_count = int(request.cookies.get("guest_requests", "0"))
-            json_resp.set_cookie(key="guest_requests", value=str(guest_count + 1), httponly=False)
+            if provider_clean == "deepseek":
+                guest_ds_count = int(request.cookies.get("guest_deepseek_requests", "0"))
+                json_resp.set_cookie(key="guest_deepseek_requests", value=str(guest_ds_count + 1), httponly=False)
+            else:
+                guest_count = int(request.cookies.get("guest_requests", "0"))
+                json_resp.set_cookie(key="guest_requests", value=str(guest_count + 1), httponly=False)
 
         return json_resp
 
@@ -626,28 +760,44 @@ HTML_TEMPLATE = """
     <style>
         :root {
             --bg-main: #010204;
-            --bg-sidebar: rgba(4, 6, 10, 0.95);
-            --card-bg: rgba(10, 13, 20, 0.75);
-            --card-hover: rgba(18, 23, 35, 0.9);
+            --bg-sidebar: rgba(4, 6, 10, 0.96);
             --border-color: rgba(255, 255, 255, 0.07);
-            --border-ruby: rgba(244, 63, 94, 0.35);
-            --ruby-gradient: linear-gradient(135deg, #f43f5e 0%, #8b5cf6 100%);
-            --ruby-glow: rgba(244, 63, 94, 0.22);
+            --accent-primary: #f43f5e;
+            --accent-secondary: #8b5cf6;
+            --accent-gradient: linear-gradient(135deg, #f43f5e 0%, #8b5cf6 100%);
+            --accent-soft: rgba(244, 63, 94, 0.14);
+            --accent-border: rgba(244, 63, 94, 0.38);
+            --accent-text: #fda4af;
             --text-main: #f8fafc;
             --text-muted: #8892b0;
-            --user-msg-bg: linear-gradient(135deg, rgba(244, 63, 94, 0.18) 0%, rgba(168, 85, 247, 0.18) 100%);
-            --bot-msg-bg: rgba(8, 11, 18, 0.88);
+            --user-msg-bg: linear-gradient(135deg, rgba(244, 63, 94, 0.2) 0%, rgba(139, 92, 246, 0.2) 100%);
+            --bot-msg-bg: rgba(8, 11, 18, 0.9);
             --scrollbar-thumb: rgba(255, 255, 255, 0.12);
         }
 
+        body.theme-deepseek {
+            --bg-main: #02060d;
+            --bg-sidebar: rgba(4, 10, 20, 0.97);
+            --border-color: rgba(56, 189, 248, 0.14);
+            --accent-primary: #38bdf8;
+            --accent-secondary: #0284c7;
+            --accent-gradient: linear-gradient(135deg, #38bdf8 0%, #0284c7 100%);
+            --accent-soft: rgba(56, 189, 248, 0.15);
+            --accent-border: rgba(56, 189, 248, 0.45);
+            --accent-text: #7dd3fc;
+            --text-muted: #7fa2be;
+            --user-msg-bg: linear-gradient(135deg, rgba(56, 189, 248, 0.22) 0%, rgba(2, 132, 199, 0.22) 100%);
+            --bot-msg-bg: rgba(6, 14, 28, 0.92);
+        }
+
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Plus Jakarta Sans', -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
-        html, body { height: 100%; height: 100dvh; overflow: hidden; background: var(--bg-main); color: var(--text-main); }
+        html, body { height: 100%; height: 100dvh; overflow: hidden; background: var(--bg-main); color: var(--text-main); transition: background 0.35s ease, color 0.35s ease; }
         body { display: flex; position: relative; }
 
         body::before {
             content: ''; position: fixed; top: -15vh; left: 5vw; width: 45vw; height: 45vh;
-            background: radial-gradient(circle, rgba(244, 63, 94, 0.07) 0%, rgba(168, 85, 247, 0.02) 60%, transparent 85%);
-            z-index: 0; pointer-events: none; filter: blur(100px);
+            background: radial-gradient(circle, var(--accent-soft) 0%, transparent 72%);
+            z-index: 0; pointer-events: none; filter: blur(90px); transition: background 0.35s ease;
         }
 
         ::-webkit-scrollbar { width: 4px; height: 4px; }
@@ -664,22 +814,28 @@ HTML_TEMPLATE = """
             width: 280px; min-width: 280px; background: var(--bg-sidebar); backdrop-filter: blur(30px);
             -webkit-backdrop-filter: blur(30px); border-right: 1px solid var(--border-color); 
             display: flex; flex-direction: column; padding: 18px 12px; z-index: 50; height: 100dvh;
-            transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), margin-left 0.3s cubic-bezier(0.16, 1, 0.3, 1);
+            transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), margin-left 0.3s cubic-bezier(0.16, 1, 0.3, 1), background 0.35s ease, border-color 0.35s ease;
             box-shadow: 20px 0 50px rgba(0, 0, 0, 0.65);
         }
         body.sidebar-collapsed #sidebar { margin-left: -280px; }
 
-        .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 16px; padding: 0 4px; }
-        .brand-logo-svg { width: 32px; height: 32px; filter: drop-shadow(0 0 12px rgba(244, 63, 94, 0.55)); flex-shrink: 0; }
-        .brand h2 { font-size: 16px; font-weight: 800; background: linear-gradient(90deg, #fff, #fda4af); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+        .brand { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 16px; padding: 0 4px; }
+        .brand-left { display: flex; align-items: center; gap: 10px; }
+        .brand-logo-svg { width: 32px; height: 32px; filter: drop-shadow(0 0 12px var(--accent-soft)); flex-shrink: 0; transition: filter 0.35s ease; }
+        .brand h2 { font-size: 16px; font-weight: 800; background: linear-gradient(90deg, #fff, var(--accent-text)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+        .engine-chip {
+            font-size: 9.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px;
+            padding: 3px 8px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text);
+            border: 1px solid var(--accent-border); transition: all 0.3s ease;
+        }
 
         .btn-new-chat { 
-            background: var(--ruby-gradient); color: #ffffff; border: none; padding: 11px 14px; 
+            background: var(--accent-gradient); color: #ffffff; border: none; padding: 11px 14px; 
             border-radius: 12px; font-size: 12.5px; font-weight: 700; cursor: pointer; 
             display: flex; align-items: center; justify-content: center; gap: 7px; margin-bottom: 10px; 
-            transition: all 0.2s ease; box-shadow: 0 4px 20px rgba(244, 63, 94, 0.32);
+            transition: all 0.25s ease; box-shadow: 0 4px 20px var(--accent-soft);
         }
-        .btn-new-chat:hover { transform: translateY(-1px); box-shadow: 0 6px 24px rgba(244, 63, 94, 0.48); }
+        .btn-new-chat:hover { transform: translateY(-1px); filter: brightness(1.08); }
 
         .sidebar-quick-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 14px; }
         .btn-side-action {
@@ -687,9 +843,10 @@ HTML_TEMPLATE = """
             padding: 8px; border-radius: 10px; font-size: 11px; font-weight: 600; cursor: pointer;
             display: flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.2s;
         }
-        .btn-side-action:hover { background: rgba(244, 63, 94, 0.12); border-color: rgba(244, 63, 94, 0.35); color: #fff; }
+        .btn-side-action:hover { background: var(--accent-soft); border-color: var(--accent-border); color: #fff; }
         .btn-side-vip { border-color: rgba(168, 85, 247, 0.35); background: rgba(168, 85, 247, 0.08); color: #e9d5ff; }
-        .btn-side-vip:hover { background: rgba(168, 85, 247, 0.2); border-color: rgba(168, 85, 247, 0.55); }
+        body.theme-deepseek .btn-side-vip { border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); color: #bae6fd; }
+        .btn-side-vip:hover { filter: brightness(1.15); }
 
         .chats-header { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-muted); font-weight: 700; margin-bottom: 6px; padding: 0 4px; text-transform: uppercase; letter-spacing: 0.8px; }
         
@@ -700,27 +857,28 @@ HTML_TEMPLATE = """
             display: flex; justify-content: space-between; align-items: center; cursor: pointer; transition: all 0.2s ease;
         }
         .chat-item.active { 
-            background: linear-gradient(90deg, rgba(244, 63, 94, 0.12), rgba(168, 85, 247, 0.08)); 
-            border-color: rgba(244, 63, 94, 0.38); color: #ffffff;
+            background: var(--accent-soft); 
+            border-color: var(--accent-border); color: #ffffff;
         }
-        .chat-item:hover { background: rgba(255, 255, 255, 0.04); border-color: rgba(244, 63, 94, 0.28); color: #ffffff; }
+        .chat-item:hover { background: rgba(255, 255, 255, 0.04); border-color: var(--accent-border); color: #ffffff; }
         .chat-item .close-btn { color: var(--text-muted); font-size: 14px; cursor: pointer; border-radius: 5px; width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; }
-        .chat-item .close-btn:hover { color: #fb7185; background: rgba(244, 63, 94, 0.18); }
+        .chat-item .close-btn:hover { color: var(--accent-text); background: var(--accent-soft); }
 
         .sidebar-footer { font-size: 11px; color: var(--text-muted); display: flex; flex-direction: column; gap: 7px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-color); }
         .user-profile-card { background: rgba(255,255,255,0.025); border: 1px solid var(--border-color); border-radius: 11px; padding: 9px 10px; }
         .footer-info { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 0 2px; }
-        .status-dot { width: 6px; height: 6px; background: #10b981; border-radius: 50%; box-shadow: 0 0 8px rgba(16, 185, 129, 0.8); }
+        .status-dot { width: 6px; height: 6px; background: #10b981; border-radius: 50%; box-shadow: 0 0 8px rgba(16, 185, 129, 0.8); transition: all 0.3s ease; }
+        body.theme-deepseek .status-dot { background: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.9); }
 
         .btn-google-login {
             background: rgba(255, 255, 255, 0.045); border: 1px solid rgba(255, 255, 255, 0.12);
             color: #ffffff; padding: 9px 10px; border-radius: 10px; font-size: 12px; font-weight: 600;
             text-decoration: none; display: flex; align-items: center; justify-content: center; gap: 7px; transition: all 0.2s ease;
         }
-        .btn-google-login:hover { background: rgba(255, 255, 255, 0.09); border-color: rgba(244, 63, 94, 0.45); }
+        .btn-google-login:hover { background: rgba(255, 255, 255, 0.09); border-color: var(--accent-border); }
 
         .btn-admin-panel {
-            background: linear-gradient(135deg, rgba(234, 179, 8, 0.18), rgba(244, 63, 94, 0.18)); 
+            background: linear-gradient(135deg, rgba(234, 179, 8, 0.18), var(--accent-soft)); 
             border: 1px solid rgba(234, 179, 8, 0.45);
             color: #fde047; padding: 8px 10px; border-radius: 10px; font-size: 11.5px; font-weight: 700;
             cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; transition: all 0.2s ease;
@@ -745,23 +903,24 @@ HTML_TEMPLATE = """
         }
         #toast-container { z-index: 9999; pointer-events: none; justify-content: flex-end; align-items: flex-end; padding: 20px; }
         .toast {
-            background: #0f1420; border: 1px solid rgba(244, 63, 94, 0.45); color: #fff; padding: 13px 20px;
+            background: #0f1420; border: 1px solid var(--accent-border); color: #fff; padding: 13px 20px;
             border-radius: 13px; font-size: 13px; box-shadow: 0 12px 35px rgba(0,0,0,0.6); pointer-events: auto;
             animation: slideUp 0.3s ease; display: flex; align-items: center; gap: 8px;
         }
+        body.theme-deepseek .toast { background: #071324; }
         @keyframes slideUp { from { transform: translateY(20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 
         #admin-modal.active, #user-support-modal.active, #vip-modal.active, #toast-container.active { display: flex; }
 
         .admin-box {
-            background: #060910; border: 1px solid rgba(244, 63, 94, 0.3); border-radius: 22px;
+            background: #060910; border: 1px solid var(--accent-border); border-radius: 22px;
             width: 100%; max-width: 860px; height: 84dvh; display: flex; flex-direction: column; overflow: hidden;
             box-shadow: 0 25px 65px rgba(0,0,0,0.92);
         }
         .vip-modal-box {
             background: linear-gradient(180deg, #0c101a 0%, #030408 100%);
-            border: 1px solid rgba(168, 85, 247, 0.45); border-radius: 24px;
-            width: 100%; max-width: 620px; padding: 28px; box-shadow: 0 25px 65px rgba(168, 85, 247, 0.2);
+            border: 1px solid var(--accent-border); border-radius: 24px;
+            width: 100%; max-width: 620px; padding: 28px; box-shadow: 0 25px 65px rgba(0,0,0,0.7);
         }
         .admin-header {
             padding: 15px 20px; border-bottom: 1px solid var(--border-color);
@@ -769,7 +928,7 @@ HTML_TEMPLATE = """
         }
         .admin-header h3 { font-size: 14.5px; color: #fff; font-weight: 700; }
         .admin-close { background: none; border: none; color: var(--text-muted); font-size: 22px; cursor: pointer; line-height: 1; }
-        .admin-close:hover { color: #fb7185; }
+        .admin-close:hover { color: var(--accent-text); }
         
         .admin-nav-tabs, .admin-filters {
             display: flex; gap: 6px; padding: 10px 18px; background: rgba(4, 6, 11, 0.96);
@@ -779,15 +938,15 @@ HTML_TEMPLATE = """
             background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color); color: var(--text-muted);
             padding: 6px 12px; border-radius: 9px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.2s;
         }
-        .tab-btn.active { background: var(--ruby-gradient); color: #fff; border-color: transparent; }
-        .filter-btn.active { background: rgba(244, 63, 94, 0.18); border-color: rgba(244, 63, 94, 0.4); color: #fff; }
+        .tab-btn.active { background: var(--accent-gradient); color: #fff; border-color: transparent; }
+        .filter-btn.active { background: var(--accent-soft); border-color: var(--accent-border); color: #fff; }
 
         .admin-content { padding: 16px; overflow-y: auto; flex: 1; }
         .admin-table { width: 100%; border-collapse: collapse; font-size: 12px; }
         .admin-table th, .admin-table td { padding: 10px; text-align: left; border-bottom: 1px solid var(--border-color); color: #f1f5f9; }
         .admin-table th { color: var(--text-muted); font-weight: 600; background: rgba(255,255,255,0.02); }
         .admin-actions-cell select {
-            background: #111622; border: 1px solid rgba(244, 63, 94, 0.35); color: #ffffff;
+            background: #111622; border: 1px solid var(--accent-border); color: #ffffff;
             padding: 5px 8px; border-radius: 7px; font-size: 11.5px; outline: none; cursor: pointer;
         }
 
@@ -795,96 +954,115 @@ HTML_TEMPLATE = """
             background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color);
             border-radius: 12px; padding: 12px 14px; margin-bottom: 9px; display: flex; flex-direction: column; gap: 7px; cursor: pointer; transition: all 0.2s;
         }
-        .ticket-card:hover { border-color: rgba(244, 63, 94, 0.35); background: rgba(255,255,255,0.04); }
+        .ticket-card:hover { border-color: var(--accent-border); background: rgba(255,255,255,0.04); }
         .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); }
         .ticket-msg { font-size: 12.5px; color: #f1f5f9; line-height: 1.45; background: rgba(0,0,0,0.25); padding: 8px 10px; border-radius: 8px; }
 
         .vip-features-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 16px 0; }
-        .vip-feature-card { background: rgba(255, 255, 255, 0.025); border: 1px solid rgba(168, 85, 247, 0.25); padding: 12px; border-radius: 12px; display: flex; flex-direction: column; gap: 4px; }
+        .vip-feature-card { background: rgba(255, 255, 255, 0.025); border: 1px solid var(--accent-border); padding: 12px; border-radius: 12px; display: flex; flex-direction: column; gap: 4px; }
         .vip-feature-card strong { font-size: 12.5px; color: #fff; display: flex; align-items: center; gap: 6px; }
         .vip-feature-card span { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
 
         #main { flex: 1; display: flex; flex-direction: column; background: transparent; position: relative; height: 100dvh; overflow: hidden; z-index: 1; }
         
         #chat-header { 
-            height: 58px; min-height: 58px; border-bottom: 1px solid var(--border-color); 
+            height: 60px; min-height: 60px; border-bottom: 1px solid var(--border-color); 
             display: flex; align-items: center; justify-content: space-between; 
-            padding: 0 22px; background: rgba(1, 2, 4, 0.72); backdrop-filter: blur(16px); z-index: 10;
+            padding: 0 22px; background: rgba(4, 6, 10, 0.78); backdrop-filter: blur(16px); z-index: 10;
+            transition: background 0.35s ease, border-color 0.35s ease;
         }
+        body.theme-deepseek #chat-header { background: rgba(5, 13, 26, 0.85); }
+
         .header-left { display: flex; align-items: center; gap: 11px; }
-        .header-right { display: flex; align-items: center; gap: 9px; }
+        .header-right { display: flex; align-items: center; gap: 10px; }
         .menu-toggle { 
             background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color); 
             color: #ffffff; border-radius: 10px; padding: 7px; cursor: pointer; display: flex; align-items: center; justify-content: center;
         }
-        .menu-toggle:hover { border-color: rgba(244, 63, 94, 0.4); }
+        .menu-toggle:hover { border-color: var(--accent-border); }
         #chat-header h3 { font-size: 14px; font-weight: 700; color: #ffffff; }
+
+        .provider-switcher {
+            display: inline-flex; align-items: center; background: rgba(255,255,255,0.03);
+            border: 1px solid var(--border-color); border-radius: 12px; padding: 3px; gap: 3px;
+        }
+        .provider-btn {
+            border: none; background: transparent; color: var(--text-muted); font-size: 11px; font-weight: 700;
+            padding: 5px 10px; border-radius: 9px; cursor: pointer; transition: all 0.2s ease; display: flex; align-items: center; gap: 5px;
+        }
+        .provider-btn.active-gemini {
+            background: linear-gradient(135deg, #f43f5e, #8b5cf6); color: #fff; box-shadow: 0 2px 12px rgba(244, 63, 94, 0.35);
+        }
+        .provider-btn.active-deepseek {
+            background: linear-gradient(135deg, #38bdf8, #0284c7); color: #fff; box-shadow: 0 2px 12px rgba(56, 189, 248, 0.4);
+        }
+
+        .ds-mode-select {
+            display: none; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.38);
+            color: #bae6fd; font-size: 11px; font-weight: 700; padding: 5px 8px; border-radius: 9px; outline: none; cursor: pointer;
+        }
+        body.theme-deepseek .ds-mode-select { display: inline-block; }
+        .ds-mode-select option { background: #071324; color: #f8fafc; }
+
         .model-pill {
-            background: rgba(244, 63, 94, 0.09); border: 1px solid rgba(244, 63, 94, 0.28);
-            color: #fda4af; padding: 4px 11px; border-radius: 18px; font-size: 11px; font-weight: 700;
-            display: flex; align-items: center; gap: 6px;
+            background: var(--accent-soft); border: 1px solid var(--accent-border);
+            color: var(--accent-text); padding: 4px 11px; border-radius: 18px; font-size: 11px; font-weight: 700;
+            display: flex; align-items: center; gap: 6px; transition: all 0.3s ease;
+        }
+
+        /* Пиксельный питомец DeepSeek (пиксельный кит) в правом верхнем углу */
+        #deepseek-pixel-pet {
+            display: none; align-items: center; justify-content: center;
+            width: 38px; height: 38px; border-radius: 11px;
+            background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.48);
+            box-shadow: 0 0 18px rgba(56, 189, 248, 0.28); cursor: pointer;
+            animation: pixelSwim 2.2s steps(2, end) infinite;
+        }
+        body.theme-deepseek #deepseek-pixel-pet { display: flex; }
+        #deepseek-pixel-pet svg { width: 28px; height: 28px; shape-rendering: crispEdges; image-rendering: pixelated; }
+
+        @keyframes pixelSwim {
+            0%, 100% { transform: translateY(0px); }
+            50% { transform: translateY(-2px); }
         }
 
         #chat-container { 
-            flex: 1; overflow-y: auto; padding: 22px 22px 170px 22px; 
+            flex: 1; overflow-y: auto; padding: 20px 20px 120px 20px; 
             display: flex; flex-direction: column; gap: 18px; max-width: 960px; width: 100%; margin: 0 auto; position: relative; z-index: 2;
         }
 
         .welcome-dashboard {
-            display: flex; flex-direction: column; gap: 20px; width: 100%; margin: auto 0; padding: 10px 0;
-            animation: fadeIn 0.4s ease;
+            display: flex; flex-direction: column; gap: 16px; width: 100%; margin: auto 0; padding: 10px 0;
+            animation: fadeIn 0.35s ease;
         }
         @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 
         .hero-banner {
-            background: linear-gradient(135deg, rgba(244, 63, 94, 0.15) 0%, rgba(168, 85, 247, 0.12) 50%, rgba(10, 14, 24, 0.85) 100%);
-            border: 1px solid rgba(244, 63, 94, 0.3); border-radius: 22px; padding: 24px 26px;
+            background: linear-gradient(135deg, var(--accent-soft) 0%, rgba(16, 18, 28, 0.9) 65%, rgba(8, 10, 16, 0.95) 100%);
+            border: 1px solid var(--accent-border); border-radius: 22px; padding: 24px 26px;
             display: flex; align-items: center; justify-content: space-between; gap: 20px;
-            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255,255,255,0.08);
-            position: relative; overflow: hidden;
+            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+            position: relative; overflow: hidden; transition: all 0.35s ease;
         }
-        .hero-text { max-width: 580px; z-index: 2; }
+        body.theme-deepseek .hero-banner {
+            background: linear-gradient(135deg, rgba(56, 189, 248, 0.2) 0%, rgba(2, 132, 199, 0.09) 55%, rgba(5, 14, 28, 0.96) 100%);
+        }
+        .hero-text { max-width: 620px; z-index: 2; }
         .hero-badge {
-            display: inline-flex; align-items: center; gap: 6px; background: rgba(244, 63, 94, 0.2);
-            border: 1px solid rgba(244, 63, 94, 0.4); color: #fda4af; font-size: 11px; font-weight: 700;
+            display: inline-flex; align-items: center; gap: 6px; background: var(--accent-soft);
+            border: 1px solid var(--accent-border); color: var(--accent-text); font-size: 11px; font-weight: 700;
             padding: 4px 10px; border-radius: 20px; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.5px;
         }
-        .hero-banner h1 { font-size: 25px; font-weight: 800; color: #ffffff; line-height: 1.22; margin-bottom: 8px; }
+        .hero-banner h1 { font-size: 24px; font-weight: 800; color: #ffffff; line-height: 1.22; margin-bottom: 8px; }
         .hero-banner p { font-size: 13.5px; color: #cbd5e1; line-height: 1.5; }
-        .hero-ruby-art { width: 80px; height: 80px; flex-shrink: 0; filter: drop-shadow(0 0 24px rgba(244, 63, 94, 0.65)); }
-
-        .bento-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; width: 100%; }
-        .bento-card {
-            background: var(--card-bg); border: 1px solid var(--border-color); border-radius: 18px;
-            padding: 18px 20px; cursor: pointer; transition: all 0.25s cubic-bezier(0.16, 1, 0.3, 1);
-            display: flex; flex-direction: column; gap: 8px; text-align: left; position: relative;
-        }
-        .bento-card:hover {
-            background: var(--card-hover); border-color: rgba(244, 63, 94, 0.45);
-            transform: translateY(-2px); box-shadow: 0 12px 30px rgba(244, 63, 94, 0.12);
-        }
-        .bento-card-top { display: flex; align-items: center; justify-content: space-between; }
-        .bento-icon {
-            width: 36px; height: 36px; border-radius: 11px; display: flex; align-items: center; justify-content: center;
-            font-size: 18px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08);
-        }
-        .bento-tag { font-size: 10px; font-weight: 700; color: #a855f7; background: rgba(168,85,247,0.14); padding: 3px 8px; border-radius: 6px; }
-        .bento-card h4 { font-size: 14.5px; font-weight: 700; color: #ffffff; }
-        .bento-card p { font-size: 12px; color: var(--text-muted); line-height: 1.45; }
-
-        .quick-prompts-row { display: flex; gap: 8px; flex-wrap: wrap; }
-        .quick-chip {
-            background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); color: #cbd5e1;
-            padding: 7px 13px; border-radius: 20px; font-size: 11.5px; cursor: pointer; transition: all 0.2s;
-        }
-        .quick-chip:hover { background: rgba(244, 63, 94, 0.14); border-color: rgba(244, 63, 94, 0.35); color: #fff; }
+        .hero-ruby-art { width: 78px; height: 78px; flex-shrink: 0; filter: drop-shadow(0 0 20px var(--accent-soft)); transition: all 0.35s ease; }
 
         .msg-row { display: flex; flex-direction: column; width: 100%; z-index: 2; }
         .msg-row.user-row { align-items: flex-end; }
         .msg-row.bot-row { align-items: flex-start; }
 
         .msg-user { 
-            background: var(--user-msg-bg); color: #ffffff; border: 1px solid rgba(244, 63, 94, 0.28); 
+            background: var(--user-msg-bg); color: #ffffff; border: 1px solid var(--accent-border); 
             border-radius: 18px 18px 4px 18px; padding: 12px 16px; font-size: 13.5px; line-height: 1.55; max-width: 82%; word-break: break-word; 
         }
         .msg-bot { 
@@ -895,7 +1073,7 @@ HTML_TEMPLATE = """
         .msg-bot p { margin-bottom: 10px; }
         .msg-bot p:last-child { margin-bottom: 0; }
         .msg-bot ul, .msg-bot ol { margin: 8px 0 10px 20px; }
-        .msg-bot code { background: rgba(255, 255, 255, 0.07); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #fda4af; }
+        .msg-bot code { background: rgba(255, 255, 255, 0.07); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--accent-text); }
         .msg-bot pre { background: #030407; padding: 14px; border-radius: 12px; overflow-x: auto; margin: 12px 0; border: 1px solid rgba(255,255,255,0.09); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #e2e8f0; }
 
@@ -909,76 +1087,78 @@ HTML_TEMPLATE = """
             border: 1px solid rgba(255,255,255,0.12); color: #cbd5e1; font-size: 10.5px; font-weight: 600;
             padding: 4px 9px; border-radius: 7px; cursor: pointer; transition: all 0.2s;
         }
-        .copy-code-btn:hover { background: rgba(244, 63, 94, 0.25); color: #fff; border-color: rgba(244, 63, 94, 0.4); }
+        .copy-code-btn:hover { background: var(--accent-soft); color: #fff; border-color: var(--accent-border); }
 
-        .file-preview-tag { display: inline-flex; align-items: center; gap: 6px; background: rgba(244, 63, 94, 0.16); padding: 4px 9px; border-radius: 8px; font-size: 11px; margin-bottom: 6px; color: #fda4af; }
+        .file-preview-tag { display: inline-flex; align-items: center; gap: 6px; background: var(--accent-soft); padding: 4px 9px; border-radius: 8px; font-size: 11px; margin-bottom: 6px; color: var(--accent-text); }
 
         .loader-box {
             display: flex; align-items: center; gap: 12px; background: var(--bot-msg-bg);
             border: 1px solid var(--border-color); border-radius: 18px 18px 18px 4px; padding: 13px 18px; font-size: 13px; color: var(--text-muted);
         }
         .spinner {
-            width: 15px; height: 15px; border: 2px solid rgba(244, 63, 94, 0.22);
-            border-top-color: #f43f5e; border-radius: 50%; animation: spin 0.8s linear infinite;
+            width: 15px; height: 15px; border: 2px solid var(--accent-soft);
+            border-top-color: var(--accent-primary); border-radius: 50%; animation: spin 0.8s linear infinite;
         }
         @keyframes spin { to { transform: rotate(360deg); } }
 
         #input-wrapper {
             position: absolute; bottom: 0; left: 0; right: 0; 
-            padding: 12px 22px 16px 22px; padding-bottom: calc(16px + env(safe-area-inset-bottom));
-            background: linear-gradient(180deg, rgba(1, 2, 4, 0) 0%, rgba(1, 2, 4, 0.94) 35%, var(--bg-main) 100%);
+            padding: 8px 20px 14px 20px; padding-bottom: calc(14px + env(safe-area-inset-bottom));
+            background: linear-gradient(180deg, rgba(1, 2, 4, 0) 0%, var(--bg-main) 88%);
             z-index: 20;
         }
-        .input-area-max { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+        .input-area-max { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
 
         .persona-bar { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
         .persona-pill {
-            background: rgba(10, 13, 20, 0.85); border: 1px solid var(--border-color); color: var(--text-muted);
+            background: rgba(10, 13, 20, 0.88); border: 1px solid var(--border-color); color: var(--text-muted);
             padding: 5px 12px; border-radius: 20px; font-size: 11.5px; font-weight: 600; cursor: pointer;
             white-space: nowrap; transition: all 0.2s; display: flex; align-items: center; gap: 5px;
         }
-        .persona-pill:hover { border-color: rgba(244, 63, 94, 0.35); color: #fff; }
+        .persona-pill:hover { border-color: var(--accent-border); color: #fff; }
         .persona-pill.active {
-            background: linear-gradient(135deg, rgba(244, 63, 94, 0.22), rgba(168, 85, 247, 0.22));
-            border-color: rgba(244, 63, 94, 0.55); color: #ffffff; box-shadow: 0 2px 12px rgba(244, 63, 94, 0.2);
+            background: var(--accent-soft);
+            border-color: var(--accent-border); color: #ffffff; box-shadow: 0 2px 12px var(--accent-soft);
         }
 
         #input-container { 
             background: rgba(8, 11, 18, 0.95); backdrop-filter: blur(26px); 
-            border: 1px solid rgba(244, 63, 94, 0.25); border-radius: 18px; 
+            border: 1px solid var(--accent-border); border-radius: 17px; 
             padding: 7px 10px; display: flex; flex-direction: column; gap: 6px; box-shadow: 0 12px 35px rgba(0, 0, 0, 0.7);
+            transition: all 0.3s ease;
         }
-        #input-container:focus-within { border-color: rgba(244, 63, 94, 0.55); box-shadow: 0 12px 35px rgba(244, 63, 94, 0.14); }
-        #file-info-bar { display: none; align-items: center; justify-content: space-between; background: rgba(244, 63, 94, 0.14); padding: 5px 10px; border-radius: 8px; font-size: 11px; color: #fda4af; }
-        #file-info-bar button { background: none; border: none; color: #fb7185; cursor: pointer; font-size: 13px; }
+        body.theme-deepseek #input-container { background: rgba(6, 14, 28, 0.96); }
+        #input-container:focus-within { filter: brightness(1.05); }
+        #file-info-bar { display: none; align-items: center; justify-content: space-between; background: var(--accent-soft); padding: 5px 10px; border-radius: 8px; font-size: 11px; color: var(--accent-text); }
+        #file-info-bar button { background: none; border: none; color: var(--accent-text); cursor: pointer; font-size: 13px; }
 
         .input-row { display: flex; gap: 7px; align-items: center; width: 100%; }
         .mini-btn { 
             background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: var(--text-muted); 
             padding: 9px; border-radius: 11px; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.2s;
         }
-        .mini-btn:hover { background: rgba(244, 63, 94, 0.14); border-color: rgba(244, 63, 94, 0.35); color: #fff; }
+        .mini-btn:hover { background: var(--accent-soft); border-color: var(--accent-border); color: #fff; }
         #prompt-input { flex: 1; background: transparent; border: none; color: #ffffff; font-size: 13.5px; outline: none; min-width: 0; padding: 5px; }
         #prompt-input::placeholder { color: var(--text-muted); }
         
         .btn-action { 
-            background: var(--ruby-gradient); color: #ffffff; border: none; border-radius: 11px; 
+            background: var(--accent-gradient); color: #ffffff; border: none; border-radius: 11px; 
             padding: 10px 18px; font-size: 12.5px; font-weight: 700; cursor: pointer; flex-shrink: 0; 
-            display: flex; align-items: center; justify-content: center; min-width: 96px; transition: all 0.2s;
+            display: flex; align-items: center; justify-content: center; min-width: 96px; transition: all 0.25s;
         }
-        .btn-action:hover { box-shadow: 0 4px 18px rgba(244, 63, 94, 0.4); }
-        .btn-action.cancel-mode { background: rgba(244, 63, 94, 0.14); border: 1px solid rgba(244, 63, 94, 0.38); color: #fb7185; }
+        .btn-action:hover { filter: brightness(1.08); }
+        .btn-action.cancel-mode { background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent-text); }
 
         @media (max-width: 768px) {
             #sidebar { position: fixed; top: 0; left: 0; margin-left: 0 !important; transform: translateX(-100%); }
             #sidebar.mobile-open { transform: translateX(0); }
-            #chat-header { padding: 0 14px; }
-            #chat-container { padding: 14px 14px 165px 14px; }
-            #input-wrapper { padding: 10px 14px; }
-            .bento-grid { grid-template-columns: 1fr; }
+            #chat-header { padding: 0 12px; }
+            #chat-container { padding: 14px 14px 135px 14px; }
+            #input-wrapper { padding: 8px 12px; }
             .hero-ruby-art { display: none; }
             .hero-banner { padding: 18px; }
             .hero-banner h1 { font-size: 20px; }
+            .model-pill { display: none; }
         }
     </style>
 </head>
@@ -997,7 +1177,7 @@ HTML_TEMPLATE = """
             <div class="vip-features-grid">
                 <div class="vip-feature-card">
                     <strong>♾ Безлимитные запросы</strong>
-                    <span>Общайтесь с Gemini 2.5 Flash 24/7 без суточных лимитов.</span>
+                    <span>Общайтесь с Gemini без суточных лимитов.</span>
                 </div>
                 <div class="vip-feature-card">
                     <strong>👁 Анализ фото и вижена</strong>
@@ -1085,13 +1265,25 @@ HTML_TEMPLATE = """
 
     <div id="sidebar">
         <div class="brand">
-            <svg class="brand-logo-svg" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <defs><linearGradient id="rubyGrad" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="#f43f5e" /><stop offset="100%" stop-color="#8b5cf6" /></linearGradient></defs>
-                <path d="M50 8 L88 35 L50 92 L12 35 Z" stroke="url(#rubyGrad)" stroke-width="4" fill="rgba(244,63,94,0.08)" />
-                <path d="M12 35 L88 35 M50 8 L30 35 M50 8 L70 35 M50 92 L30 35 M50 92 L70 35" stroke="url(#rubyGrad)" stroke-width="2" opacity="0.7" />
-                <circle cx="50" cy="48" r="12" fill="#f43f5e" opacity="0.25" />
-            </svg>
-            <div><h2>Rubinov AI</h2></div>
+            <div class="brand-left">
+                <svg class="brand-logo-svg" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
+                    <defs>
+                        <linearGradient id="brandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                            <stop offset="0%" stop-color="#f43f5e" />
+                            <stop offset="100%" stop-color="#8b5cf6" />
+                        </linearGradient>
+                        <linearGradient id="dsBrandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                            <stop offset="0%" stop-color="#38bdf8" />
+                            <stop offset="100%" stop-color="#0284c7" />
+                        </linearGradient>
+                    </defs>
+                    <path id="sidebar-gem-path" d="M50 8 L88 35 L50 92 L12 35 Z" stroke="url(#brandGrad)" stroke-width="4" fill="rgba(244,63,94,0.08)" />
+                    <path id="sidebar-gem-lines" d="M12 35 L88 35 M50 8 L30 35 M50 8 L70 35 M50 92 L30 35 M50 92 L70 35" stroke="url(#brandGrad)" stroke-width="2" opacity="0.7" />
+                    <circle cx="50" cy="48" r="12" fill="currentColor" opacity="0.2" />
+                </svg>
+                <h2>Rubinov AI</h2>
+            </div>
+            <span class="engine-chip" id="sidebar-engine-chip">GEMINI</span>
         </div>
 
         <button type="button" class="btn-new-chat" onclick="createNewChat()">
@@ -1110,8 +1302,8 @@ HTML_TEMPLATE = """
         <div class="sidebar-footer">
             USER_AUTH_BLOCK
             <div class="footer-info">
-                <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span>Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v2.5 OLED</span>
+                <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-engine-status">Gemini 2.5 Online</span></div>
+                <span style="font-size:10px; opacity:0.65;" id="sidebar-version-tag">v2.5 OLED</span>
             </div>
         </div>
     </div>
@@ -1125,7 +1317,35 @@ HTML_TEMPLATE = """
                 <h3 id="current-chat-title">Новый чат</h3>
             </div>
             <div class="header-right">
+                <div class="provider-switcher" title="Переключение между Gemini и DeepSeek">
+                    <button type="button" class="provider-btn active-gemini" id="btn-provider-gemini" onclick="switchProvider('gemini')">✦ Gemini</button>
+                    <button type="button" class="provider-btn" id="btn-provider-deepseek" onclick="switchProvider('deepseek')">🐳 DeepSeek</button>
+                </div>
+                <select class="ds-mode-select" id="ds-mode-select" onchange="switchDsMode(this.value)" title="Режим DeepSeek">
+                    <option value="chat">Chat</option>
+                    <option value="reasoner">Reasoner</option>
+                </select>
                 <span class="model-pill" id="active-persona-badge">🤖 Универсальный</span>
+                <div id="deepseek-pixel-pet" title="Пиксельный питомец DeepSeek — нажми на меня!" onclick="petDeepSeekClick()">
+                    <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
+                        <!-- Фонтанчик воды -->
+                        <rect x="7" y="1" width="1" height="2" fill="#bae6fd"/>
+                        <rect x="9" y="1" width="1" height="2" fill="#bae6fd"/>
+                        <!-- Хвост кита -->
+                        <rect x="1" y="7" width="2" height="2" fill="#0284c7"/>
+                        <rect x="1" y="10" width="2" height="2" fill="#0284c7"/>
+                        <rect x="3" y="8" width="2" height="3" fill="#38bdf8"/>
+                        <!-- Тело кита -->
+                        <rect x="5" y="4" width="8" height="7" fill="#38bdf8"/>
+                        <rect x="6" y="3" width="6" height="1" fill="#7dd3fc"/>
+                        <rect x="6" y="10" width="6" height="2" fill="#bae6fd"/>
+                        <!-- Плавник -->
+                        <rect x="7" y="9" width="2" height="2" fill="#0284c7"/>
+                        <!-- Глаз -->
+                        <rect x="10" y="6" width="2" height="2" fill="#030914"/>
+                        <rect x="10" y="6" width="1" height="1" fill="#f0f9ff"/>
+                    </svg>
+                </div>
             </div>
         </div>
 
@@ -1147,10 +1367,10 @@ HTML_TEMPLATE = """
                     </div>
                     <div class="input-row">
                         <input type="file" id="file-input" accept="image/*" style="display: none;" onchange="handleFileSelect(event)" />
-                        <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото (VIP)">
+                        <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                         </button>
-                        <button type="button" class="mini-btn" onclick="triggerImageGenerationPrompt()" title="Сгенерировать картинку">
+                        <button type="button" class="mini-btn" id="btn-gen-art" onclick="triggerImageGenerationPrompt()" title="Сгенерировать картинку (Gemini)">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
                         </button>
                         <input type="text" id="prompt-input" placeholder="Введите ваш запрос..." onkeydown="handleKeyPress(event)" />
@@ -1162,8 +1382,10 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v5') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v5') || null;
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_ds_v1') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_ds_v1') || null;
+        let currentProvider = localStorage.getItem('rubinov_provider_ds_v1') || 'deepseek';
+        let currentDsMode = localStorage.getItem('rubinov_ds_mode_v1') || 'chat';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -1174,7 +1396,9 @@ HTML_TEMPLATE = """
         let allTicketsCache = [];
         let currentFilter = 'all';
         let myCurrentStatus = 'guest';
+        let isSuperAdmin = false;
         let windowCurrentUserEmail = '';
+        let statusDataCache = { requests_used: 0, deepseek_used: 0, deepseek_limit: 10 };
 
         const SUPER_ADMIN_EMAIL = "8914rpwtutw@gmail.com".toLowerCase();
 
@@ -1183,7 +1407,97 @@ HTML_TEMPLATE = """
             const toast = document.getElementById('toast-msg');
             toast.textContent = text;
             container.classList.add('active');
-            setTimeout(() => container.classList.remove('active'), 2500);
+            setTimeout(() => container.classList.remove('active'), 2600);
+        }
+
+        function petDeepSeekClick() {
+            const phrases = [
+                "🐳 Пиксельный кит DeepSeek на связи!",
+                "🌊 Глубокий анализ и код уже готовы!",
+                "✨ DeepSeek режим активирован!"
+            ];
+            showToast(phrases[Math.floor(Math.random() * phrases.length)]);
+        }
+
+        function updateLimitLabel() {
+            const limitEl = document.getElementById('sidebar-limit-info');
+            if (!limitEl) return;
+
+            if (currentProvider === 'deepseek') {
+                if (isSuperAdmin || windowCurrentUserEmail === SUPER_ADMIN_EMAIL) {
+                    limitEl.textContent = 'DeepSeek: ♾ Безлимит';
+                    limitEl.style.color = '#38bdf8';
+                } else {
+                    const used = statusDataCache.deepseek_used || 0;
+                    const maxD = statusDataCache.deepseek_limit || 10;
+                    limitEl.textContent = `DeepSeek запросы: ${used}/${maxD}`;
+                    limitEl.style.color = '#7dd3fc';
+                }
+            } else {
+                if (myCurrentStatus === 'vip' || myCurrentStatus === 'admin') {
+                    limitEl.textContent = '♾ Безлимит';
+                    limitEl.style.color = '#c084fc';
+                } else {
+                    limitEl.textContent = `Запросы: ${statusDataCache.requests_used || 0}/50`;
+                    limitEl.style.color = '#94a3b8';
+                }
+            }
+        }
+
+        function applyProviderTheme(provider) {
+            const isDeepSeek = provider === 'deepseek';
+            document.body.classList.toggle('theme-deepseek', isDeepSeek);
+
+            const gemBtn = document.getElementById('btn-provider-gemini');
+            const dsBtn = document.getElementById('btn-provider-deepseek');
+            gemBtn.classList.toggle('active-gemini', !isDeepSeek);
+            dsBtn.classList.toggle('active-deepseek', isDeepSeek);
+
+            const dsModeSel = document.getElementById('ds-mode-select');
+            if (dsModeSel) dsModeSel.value = currentDsMode;
+
+            const chip = document.getElementById('sidebar-engine-chip');
+            const statusText = document.getElementById('sidebar-engine-status');
+            const verTag = document.getElementById('sidebar-version-tag');
+            const gemPath = document.getElementById('sidebar-gem-path');
+            const gemLines = document.getElementById('sidebar-gem-lines');
+            const artBtn = document.getElementById('btn-gen-art');
+
+            if (isDeepSeek) {
+                chip.textContent = 'DEEPSEEK';
+                statusText.textContent = `DeepSeek ${currentDsMode === 'reasoner' ? 'Reasoner' : 'Chat'} Online`;
+                verTag.textContent = 'DS ENGINE';
+                if (gemPath) { gemPath.setAttribute('stroke', 'url(#dsBrandGrad)'); gemPath.setAttribute('fill', 'rgba(56,189,248,0.12)'); }
+                if (gemLines) { gemLines.setAttribute('stroke', 'url(#dsBrandGrad)'); }
+                if (artBtn) artBtn.style.opacity = '0.45';
+            } else {
+                chip.textContent = 'GEMINI';
+                statusText.textContent = 'Gemini 2.5 Online';
+                verTag.textContent = 'v2.5 OLED';
+                if (gemPath) { gemPath.setAttribute('stroke', 'url(#brandGrad)'); gemPath.setAttribute('fill', 'rgba(244,63,94,0.08)'); }
+                if (gemLines) { gemLines.setAttribute('stroke', 'url(#brandGrad)'); }
+                if (artBtn) artBtn.style.opacity = '1';
+            }
+
+            updateLimitLabel();
+            const active = chats.find(c => c.id === currentChatId);
+            if (active && active.messages.length === 0) {
+                renderMessages(active.messages);
+            }
+        }
+
+        function switchProvider(provider) {
+            currentProvider = provider;
+            localStorage.setItem('rubinov_provider_ds_v1', currentProvider);
+            applyProviderTheme(currentProvider);
+            showToast(provider === 'deepseek' ? '🐳 Переключено на DeepSeek (10 запросов)' : '✦ Переключено на Gemini');
+        }
+
+        function switchDsMode(mode) {
+            currentDsMode = mode;
+            localStorage.setItem('rubinov_ds_mode_v1', currentDsMode);
+            applyProviderTheme(currentProvider);
+            showToast(mode === 'reasoner' ? '🧠 Режим DeepSeek Reasoner' : '💬 Режим DeepSeek Chat');
         }
 
         function selectPersona(key, label, btn) {
@@ -1193,34 +1507,23 @@ HTML_TEMPLATE = """
             document.getElementById('active-persona-badge').textContent = label;
         }
 
-        function usePresetCard(personaKey, personaLabel, promptPrefix) {
-            const btn = document.querySelector(`.persona-pill[data-persona="${personaKey}"]`);
-            selectPersona(personaKey, personaLabel, btn);
-            const input = document.getElementById('prompt-input');
-            input.value = promptPrefix;
-            input.focus();
-        }
-
         async function checkUserStatusRealtime() {
             try {
                 const res = await fetch('/api/status-check');
                 if (res.ok) {
                     const data = await res.json();
                     windowCurrentUserEmail = (data.email || '').toLowerCase();
+                    isSuperAdmin = Boolean(data.is_super_admin || windowCurrentUserEmail === SUPER_ADMIN_EMAIL);
+                    statusDataCache = {
+                        requests_used: data.requests_used || 0,
+                        deepseek_used: data.deepseek_used || 0,
+                        deepseek_limit: data.deepseek_limit || 10
+                    };
                     if (myCurrentStatus !== 'guest' && myCurrentStatus !== data.status && myCurrentStatus !== 'unknown') {
                         location.reload();
                     }
                     myCurrentStatus = data.status;
-
-                    const limitEl = document.getElementById('sidebar-limit-info');
-                    if (limitEl) {
-                        if (data.status === 'vip' || data.status === 'admin') {
-                            limitEl.textContent = '♾ Безлимит';
-                            limitEl.style.color = '#c084fc';
-                        } else {
-                            limitEl.textContent = `Запросы: ${data.requests_used || 0}/50`;
-                        }
-                    }
+                    updateLimitLabel();
                 }
             } catch(e) {}
         }
@@ -1237,8 +1540,8 @@ HTML_TEMPLATE = """
         }
 
         function saveState() {
-            localStorage.setItem('rubinov_chats_v5', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v5', currentChatId);
+            localStorage.setItem('rubinov_chats_ds_v1', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_ds_v1', currentChatId);
             renderChats();
         }
 
@@ -1503,6 +1806,10 @@ HTML_TEMPLATE = """
         }
 
         function checkFilePermissionAndOpen() {
+            if (currentProvider === 'deepseek') {
+                showToast('🐳 DeepSeek работает с текстовыми запросами');
+                return;
+            }
             if (myCurrentStatus === 'free' || myCurrentStatus === 'guest') {
                 toggleVipModal(true);
                 return;
@@ -1562,6 +1869,10 @@ HTML_TEMPLATE = """
         }
 
         function triggerImageGenerationPrompt() {
+            if (currentProvider === 'deepseek') {
+                showToast('🐳 Генерация картинок доступна в режиме Gemini');
+                return;
+            }
             const input = document.getElementById('prompt-input');
             input.value = "Нарисуй: ";
             input.focus();
@@ -1588,63 +1899,23 @@ HTML_TEMPLATE = """
             chatContainer.innerHTML = '';
 
             if (messages.length === 0) {
+                const isDeepSeek = currentProvider === 'deepseek';
                 const welcome = document.createElement('div');
                 welcome.className = 'welcome-dashboard';
                 welcome.innerHTML = `
                     <div class="hero-banner">
                         <div class="hero-text">
-                            <div class="hero-badge">✦ Rubinov AI Studio 2.5</div>
-                            <h1>Чем я могу помочь вам сегодня?</h1>
-                            <p>Единая нейросетевая студия для генерации кода, создания артов в высоком разрешении, анализа изображений и работы с текстом.</p>
+                            <div class="hero-badge">${isDeepSeek ? '🐳 DEEPSEEK ENGINE • 10 ЗАПРОСОВ' : '✦ RUBINOV AI • GEMINI ENGINE'}</div>
+                            <h1>${isDeepSeek ? 'Готов к работе в режиме DeepSeek' : 'Чем я могу помочь вам сегодня?'}</h1>
+                            <p>${isDeepSeek
+                                ? 'Студия с поддержкой DeepSeek (Chat и Reasoner). Лимит — 10 запросов на пользователя (для супер-админа безлимит).'
+                                : 'Переключайтесь между Gemini и DeepSeek в правом верхнем углу, выбирайте роль ассистента и отправляйте запросы.'
+                            }</p>
                         </div>
                         <svg class="hero-ruby-art" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M50 6 L90 34 L50 94 L10 34 Z" stroke="url(#rubyGrad)" stroke-width="3.5" fill="rgba(244,63,94,0.12)" />
-                            <path d="M10 34 L90 34 M50 6 L30 34 M50 6 L70 34 M50 94 L30 34 M50 94 L70 34" stroke="url(#rubyGrad)" stroke-width="2" opacity="0.8" />
+                            <path d="M50 6 L90 34 L50 94 L10 34 Z" stroke="${isDeepSeek ? '#38bdf8' : 'url(#brandGrad)'}" stroke-width="3.5" fill="${isDeepSeek ? 'rgba(56,189,248,0.14)' : 'rgba(244,63,94,0.12)'}" />
+                            <path d="M10 34 L90 34 M50 6 L30 34 M50 6 L70 34 M50 94 L30 34 M50 94 L70 34" stroke="${isDeepSeek ? '#38bdf8' : 'url(#brandGrad)'}" stroke-width="2" opacity="0.85" />
                         </svg>
-                    </div>
-
-                    <div class="bento-grid">
-                        <div class="bento-card" onclick="usePresetCard('coder', '💻 Программист', 'Напиши скрипт на Python для: ')">
-                            <div class="bento-card-top">
-                                <div class="bento-icon">💻</div>
-                                <span class="bento-tag">Dev Mode</span>
-                            </div>
-                            <h4>Разработка и отладка кода</h4>
-                            <p>Создание скриптов, ботов, веб-приложений, поиск багов и рефакторинг на Python, JS, HTML/CSS.</p>
-                        </div>
-
-                        <div class="bento-card" onclick="triggerImageGenerationPrompt()">
-                            <div class="bento-card-top">
-                                <div class="bento-icon">🎨</div>
-                                <span class="bento-tag">HD Art</span>
-                            </div>
-                            <h4>Генерация изображений</h4>
-                            <p>Создание детализированных иллюстраций, логотипов и артов по текстовому описанию.</p>
-                        </div>
-
-                        <div class="bento-card" onclick="checkFilePermissionAndOpen()">
-                            <div class="bento-card-top">
-                                <div class="bento-icon">👁</div>
-                                <span class="bento-tag">VIP Vision</span>
-                            </div>
-                            <h4>Анализ фото и скриншотов</h4>
-                            <p>Распознавание текста, решение задач по фотографии, разбор графиков и ошибок на скриншоте.</p>
-                        </div>
-
-                        <div class="bento-card" onclick="usePresetCard('copywriter', '✍️ Копирайтер', 'Напиши продающий пост для Telegram на тему: ')">
-                            <div class="bento-card-top">
-                                <div class="bento-icon">✍️</div>
-                                <span class="bento-tag">Content</span>
-                            </div>
-                            <h4>Копирайтинг и контент</h4>
-                            <p>Написание постов для Telegram, рекламных офферов, статей, рерайт и перевод текстов.</p>
-                        </div>
-                    </div>
-
-                    <div class="quick-prompts-row">
-                        <button type="button" class="quick-chip" onclick="usePresetCard('default', '🤖 Универсальный', 'Составь пошаговый план запуска Telegram-бота')">🚀 План запуска проекта</button>
-                        <button type="button" class="quick-chip" onclick="usePresetCard('default', '🤖 Универсальный', 'Нарисуй: футуристический рубиновый кристалл в киберпанк городе')">💎 Арт: Рубин в киберпанке</button>
-                        <button type="button" class="quick-chip" onclick="usePresetCard('coder', '💻 Программист', 'Объясни простыми словами как работает асинхронность в Python')">⚡ Python AsyncIO</button>
                     </div>
                 `;
                 chatContainer.appendChild(welcome);
@@ -1747,6 +2018,7 @@ HTML_TEMPLATE = """
 
             const currentFile = selectedFile;
             const currentFileBase64 = selectedFileBase64;
+            const usedProvider = currentProvider;
 
             activeChat.messages.push({
                 role: 'user',
@@ -1759,13 +2031,15 @@ HTML_TEMPLATE = """
             input.value = '';
             removeSelectedFile();
 
-            showLoader();
+            showLoader(usedProvider);
             setGeneratingState(true);
 
             activeController = new AbortController();
             const formData = new FormData();
             formData.append('prompt', text);
             formData.append('persona', currentPersona);
+            formData.append('provider', usedProvider);
+            formData.append('ds_mode', currentDsMode);
             if (currentFile) formData.append('file', currentFile);
 
             fetch('/api/chat', {
@@ -1802,16 +2076,17 @@ HTML_TEMPLATE = """
             });
         }
 
-        function showLoader() {
+        function showLoader(provider) {
             removeLoader();
             const container = document.getElementById('chat-container');
             const loaderRow = document.createElement('div');
             loaderRow.className = 'msg-row bot-row';
             loaderRow.id = 'active-loader';
+            const label = provider === 'deepseek' ? 'DeepSeek думает...' : 'Rubinov AI думает...';
             loaderRow.innerHTML = `
                 <div class="loader-box">
                     <div class="spinner"></div>
-                    <span>Rubinov AI думает...</span>
+                    <span>${label}</span>
                 </div>
             `;
             container.appendChild(loaderRow);
@@ -1833,6 +2108,7 @@ HTML_TEMPLATE = """
                 .replace(/'/g, "&#039;");
         }
 
+        applyProviderTheme(currentProvider);
         renderChats();
     </script>
 </body>
