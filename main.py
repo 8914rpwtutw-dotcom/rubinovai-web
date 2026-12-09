@@ -214,18 +214,33 @@ def get_user_status(email: Optional[str]) -> str:
 
 PERSONA_INSTRUCTIONS = {
     "default": (
-        "Ты Rubinov AI — быстрый, точный и дружелюбный ИИ-ассистент. "
-        "Отвечай по делу, структурированно и понятно. Если спрашивают погоду, курсы валют или актуальные события — "
-        "используй поиск Google, если он доступен, и укажи актуальные данные."
+        "Ты Rubinov AI — быстрый и структурированный ИИ-ассистент. "
+        "Всегда начинай с **🎯 Главной темы / сути** (1–2 чётких предложения, на чём заострить внимание). "
+        "Когда сравниваешь варианты, даёшь характеристики, цены, параметры или списки — оформляй данные в **Markdown-таблицу**. "
+        "Для удобного чтения используй цветные выделения: "
+        "[green:плюс / выгодно / готово], [blue:факт / цифра / параметр], "
+        "[purple:главный вывод / акцент], [gold:важно / риск / совет]. "
+        "Если спрашивают погоду, курсы валют или актуальные события — используй поиск Google, если он доступен."
+    ),
+    "tables_focus": (
+        "Ты визуальный аналитик Rubinov AI. Твоя главная задача — делать ответы максимально наглядными и понятными:\n"
+        "1. **🎯 Главный акцент:** в самом начале в 1–2 предложениях сформулируй главную тему и суть ответа — на что смотреть в первую очередь.\n"
+        "2. **📊 Таблицы с данными:** своди ключевые факты, сравнения, этапы, параметры или цифры в аккуратную Markdown-таблицу.\n"
+        "3. **🎨 Разноцветные акценты:** выделяй разные смыслы разными цветами через теги:\n"
+        "   - [green:текст] — зелёное выделение (преимущества, позитив, решение);\n"
+        "   - [blue:текст] — синее выделение (данные, факты, детали, цифры);\n"
+        "   - [purple:текст] — фиолетовое выделение (ключевая мысль / главная тема);\n"
+        "   - [gold:текст] — золотое выделение (предупреждение, нюанс, на что обратить внимание)."
     ),
     "coder": (
-        "Ты Senior Fullstack & Python архитектор. Пиши чистый, рабочий код с краткими пояснениями."
+        "Ты Senior Fullstack & Python архитектор. Сначала выдели главную суть задачи, затем дай чистый рабочий код, "
+        "а при сравнении подходов используй таблицы и цветные маркеры [green:...], [blue:...], [purple:...], [gold:...]."
     ),
     "copywriter": (
-        "Ты креативный копирайтер и маркетолог. Пиши живые, цепляющие тексты без воды."
+        "Ты креативный копирайтер и маркетолог. Выдели главный оффер и ключевую идею в начале, а варианты или форматы подавай наглядно и структурированно с цветными акцентами."
     ),
     "translator": (
-        "Ты профессиональный переводчик. Переводи точно и естественно, сохраняя смысл и стиль."
+        "Ты профессиональный переводчик. Давай точный перевод, а нюансы, оттенки смысла и разницу вариантов оформляй таблицей и цветными пометками."
     ),
 }
 
@@ -335,7 +350,7 @@ def generate_ai_response(
         for item in history[-6:]:
             role = "user" if item.get("role") == "user" else "model"
             txt = (item.get("text") or "").strip()
-            if txt and not txt.startswith("Вот ваше сгенерированное изображение") and not txt.startswith("⚠️"):
+            if txt and not txt.startswith("Вот ваше сгенерированное изображение") and not txt.startswith("**Подсказка:**"):
                 contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
 
     current_parts = []
@@ -348,7 +363,6 @@ def generate_ai_response(
     search_tool = types.Tool(google_search=types.GoogleSearch())
     last_err = ""
 
-    # Пробуем выбранную модель, при 404/ошибке быстро пробуем вторую версию на первом рабочем ключе
     models_to_try = [primary_model, fallback_model]
     for m_name in models_to_try:
         for api_key in api_keys[:2]:
@@ -952,7 +966,6 @@ HTML_TEMPLATE = """
             --accent-secondary: #8b5cf6;
             --accent-gradient: linear-gradient(135deg, #f43f5e 0%, #8b5cf6 100%);
             --accent-soft: rgba(244, 63, 94, 0.14);
-            --accent-border: rgba(244, 63, 94, 0.36);
             --accent-text: #fda4af;
             --text-main: #f8fafc;
             --text-muted: #94a3b8;
@@ -1154,7 +1167,7 @@ HTML_TEMPLATE = """
         }
 
         #chat-container {
-            flex: 1; overflow-y: auto; padding: 20px 20px 145px 20px;
+            flex: 1; overflow-y: auto; padding: 20px 20px 150px 20px;
             display: flex; flex-direction: column; gap: 18px; max-width: 960px; width: 100%; margin: 0 auto; z-index: 2;
         }
 
@@ -1209,6 +1222,41 @@ HTML_TEMPLATE = """
         .msg-bot pre { background: #040509; padding: 14px; border-radius: 12px; overflow-x: auto; margin: 12px 0; border: 1px solid rgba(255,255,255,0.1); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #e2e8f0; }
 
+        /* Цветные выделения внутри ответов нейросети */
+        .hl-green {
+            background: rgba(16, 185, 129, 0.16); color: #6ee7b7;
+            border: 1px solid rgba(16, 185, 129, 0.35); padding: 1px 7px; border-radius: 6px; font-weight: 600;
+        }
+        .hl-blue {
+            background: rgba(59, 130, 246, 0.16); color: #93c5fd;
+            border: 1px solid rgba(59, 130, 246, 0.35); padding: 1px 7px; border-radius: 6px; font-weight: 600;
+        }
+        .hl-purple {
+            background: rgba(168, 85, 247, 0.18); color: #e9d5ff;
+            border: 1px solid rgba(168, 85, 247, 0.38); padding: 1px 7px; border-radius: 6px; font-weight: 600;
+        }
+        .hl-gold {
+            background: rgba(245, 158, 11, 0.16); color: #fde68a;
+            border: 1px solid rgba(245, 158, 11, 0.36); padding: 1px 7px; border-radius: 6px; font-weight: 600;
+        }
+
+        /* Таблицы с данными внутри ответов нейросети */
+        .msg-bot table {
+            width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12.5px;
+            background: rgba(6, 9, 16, 0.88); border-radius: 12px; overflow: hidden;
+            border: 1px solid rgba(255, 255, 255, 0.12); display: block; overflow-x: auto;
+        }
+        .msg-bot th {
+            background: rgba(244, 63, 94, 0.16); color: #fff; font-weight: 700;
+            text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+        }
+        .msg-bot td {
+            padding: 9px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+            color: #e2e8f0; vertical-align: top;
+        }
+        .msg-bot tr:last-child td { border-bottom: none; }
+        .msg-bot tr:hover td { background: rgba(255, 255, 255, 0.03); }
+
         .chat-image-thumb { max-width: 100%; max-height: 280px; border-radius: 12px; display: block; margin-bottom: 8px; border: 1px solid rgba(255,255,255,0.15); object-fit: cover; }
         .copy-code-btn {
             position: absolute; top: 8px; right: 8px; background: rgba(255,255,255,0.08);
@@ -1233,7 +1281,6 @@ HTML_TEMPLATE = """
         }
         .input-area-max { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
 
-        /* НИЖНЯЯ ПАНЕЛЬ ВЫБОРА РОЛИ И ВЕРСИИ GEMINI 2.5 / 3.5 */
         .bottom-controls-bar {
             display: flex; align-items: center; justify-content: space-between; gap: 8px;
             flex-wrap: wrap;
@@ -1255,9 +1302,7 @@ HTML_TEMPLATE = """
             border: none; background: transparent; color: var(--text-muted); font-size: 11px; font-weight: 700;
             padding: 5px 10px; border-radius: 9px; cursor: pointer; transition: all 0.2s; white-space: nowrap;
         }
-        .ver-btn.active {
-            background: var(--accent-gradient); color: #ffffff;
-        }
+        .ver-btn.active { background: var(--accent-gradient); color: #ffffff; }
 
         #input-container {
             background: rgba(10, 13, 22, 0.96); backdrop-filter: blur(26px);
@@ -1288,7 +1333,7 @@ HTML_TEMPLATE = """
         @media (max-width: 1024px) {
             #sidebar { position: fixed; top: 0; left: 0; margin-left: 0 !important; transform: translateX(-100%); }
             #sidebar.mobile-open { transform: translateX(0); }
-            #chat-container { padding: 16px 16px 155px 16px; }
+            #chat-container { padding: 16px 16px 160px 16px; }
             .hero-banner h1 { font-size: 21px; }
         }
 
@@ -1296,7 +1341,7 @@ HTML_TEMPLATE = """
             #chat-header { padding: 8px 12px; }
             #chat-header h3 { font-size: 13px; max-width: 140px; }
             .model-pill { font-size: 10px; padding: 4px 8px; }
-            #chat-container { padding: 12px 12px 165px 12px; gap: 14px; }
+            #chat-container { padding: 12px 12px 170px 12px; gap: 14px; }
             #input-wrapper { padding: 8px 12px 12px 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
             .hero-ruby-art { display: none; }
             .hero-banner { padding: 16px; border-radius: 16px; }
@@ -1461,7 +1506,7 @@ HTML_TEMPLATE = """
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v3.2</span>
+                <span style="font-size:10px; opacity:0.65;">v3.3</span>
             </div>
         </div>
     </div>
@@ -1486,6 +1531,7 @@ HTML_TEMPLATE = """
                 <div class="bottom-controls-bar">
                     <div class="persona-bar">
                         <button type="button" class="persona-pill active" onclick="selectPersona('default', '🤖 Универсальный', this)">🤖 Универсальный</button>
+                        <button type="button" class="persona-pill" onclick="selectPersona('tables_focus', '🎯 Фокус и таблицы', this)">🎯 Фокус и таблицы</button>
                         <button type="button" class="persona-pill" onclick="selectPersona('coder', '💻 Программист', this)">💻 Программист</button>
                         <button type="button" class="persona-pill" onclick="selectPersona('copywriter', '✍️ Копирайтер', this)">✍️ Копирайтер</button>
                         <button type="button" class="persona-pill" onclick="selectPersona('translator', '🌍 Переводчик', this)">🌍 Переводчик</button>
@@ -1519,9 +1565,9 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v32') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v32') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v32') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v33') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v33') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v33') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -1550,7 +1596,7 @@ HTML_TEMPLATE = """
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v32', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v33', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
@@ -1581,6 +1627,15 @@ HTML_TEMPLATE = """
             document.querySelectorAll('.persona-pill').forEach(p => p.classList.remove('active'));
             if (btn) btn.classList.add('active');
             document.getElementById('active-persona-badge').textContent = label;
+        }
+
+        function formatColoredTags(rawText) {
+            if (!rawText) return '';
+            return rawText
+                .replace(/\[green:([\s\S]*?)\]/gi, '<span class="hl-green">$1</span>')
+                .replace(/\[blue:([\s\S]*?)\]/gi, '<span class="hl-blue">$1</span>')
+                .replace(/\[purple:([\s\S]*?)\]/gi, '<span class="hl-purple">$1</span>')
+                .replace(/\[gold:([\s\S]*?)\]/gi, '<span class="hl-gold">$1</span>');
         }
 
         async function syncChatsFromServer() {
@@ -1632,8 +1687,8 @@ HTML_TEMPLATE = """
         }
 
         function saveState() {
-            localStorage.setItem('rubinov_chats_v32', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v32', currentChatId);
+            localStorage.setItem('rubinov_chats_v33', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v33', currentChatId);
             renderChats();
         }
 
@@ -1998,7 +2053,7 @@ HTML_TEMPLATE = """
                         <div class="hero-text">
                             <div class="hero-badge">✦ RUBINOV AI</div>
                             <h1>Чем я могу помочь вам сегодня?</h1>
-                            <p>Переключайте Gemini 2.5 и Gemini 3.5 внизу экрана, задавайте вопросы о погоде, новостях, коде или генерируйте изображения.</p>
+                            <p>Переключайте Gemini 2.5 и Gemini 3.5 внизу экрана, выбирайте «🎯 Фокус и таблицы» для наглядных таблиц и цветных акцентов.</p>
                         </div>
                         <svg class="hero-ruby-art" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
                             <path d="M50 6 L90 34 L50 94 L10 34 Z" stroke="url(#brandGrad)" stroke-width="3.5" fill="rgba(244,63,94,0.14)" />
@@ -2010,9 +2065,9 @@ HTML_TEMPLATE = """
                             <strong>🌤 Погода сегодня</strong>
                             <span>Актуальный прогноз погоды</span>
                         </button>
-                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Какой сегодня курс доллара и евро к рублю?')">
-                            <strong>💱 Курсы валют</strong>
-                            <span>Свежие котировки на сегодня</span>
+                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Сравни Python, Go и Rust в таблице с плюсами и минусами')">
+                            <strong>📊 Таблица сравнения</strong>
+                            <span>Наглядный разбор с акцентами</span>
                         </button>
                         <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Нарисуй: футуристический ночной мегаполис с неоновым рубиновым светом')">
                             <strong>🎨 Генерация арта</strong>
@@ -2045,7 +2100,7 @@ HTML_TEMPLATE = """
                 } else {
                     const bubble = document.createElement('div');
                     bubble.className = msg.isNotice ? 'msg-bot msg-info-notice' : 'msg-bot';
-                    bubble.innerHTML = marked.parse(msg.text || '');
+                    bubble.innerHTML = marked.parse(formatColoredTags(msg.text || ''));
                     enhanceCodeBlocks(bubble);
                     row.appendChild(bubble);
                 }
