@@ -279,33 +279,57 @@ def _friendly_error_message(raw_err: str, model_version: str) -> str:
     )
 
 
-def generate_image_response(raw_prompt: str) -> str:
+def generate_image_response(raw_prompt: str, api_keys: List[str], model_version: str) -> str:
     clean_prompt = raw_prompt.strip()
     for prefix in [
         "Сгенерируй картинку:", "сгенерируй картинку:", "Сгенерируй картинку", "сгенерируй картинку",
         "Сгенерируй арт:", "сгенерируй арт:", "Сгенерируй фото:", "сгенерируй фото:",
-        "Нарисуй:", "нарисуй:", "Нарисуй", "нарисуй", "Draw:", "draw:"
+        "Нарисуй картинку:", "нарисуй картинку:", "Нарисуй арт:", "нарисуй арт:",
+        "Нарисуй фото:", "нарисуй фото:", "Нарисуй:", "нарисуй:", "Нарисуй", "нарисуй", "Draw:", "draw:", "Generate image:", "generate image:"
     ]:
         if clean_prompt.startswith(prefix):
             clean_prompt = clean_prompt[len(prefix):].strip()
             break
 
     if not clean_prompt:
-        clean_prompt = "sleek modern architectural glass pavilion at dusk, warm interior lights, clean minimal composition"
+        clean_prompt = "modern sports car"
 
-    enhanced_prompt = (
-        f"{clean_prompt}, high detail photography, crisp focus, balanced lighting, "
-        f"clean composition, no text, no watermark, no distortion"
-    )
-    encoded = urllib.parse.quote(enhanced_prompt)
-    seed = int(time.time()) % 100000
+    # Делаем качественный перевод и расширение промпта через Gemini
+    english_prompt = clean_prompt
+    if api_keys:
+        try:
+            client = genai.Client(api_key=api_keys[0])
+            m_name = MODEL_MAP.get(model_version, "gemini-2.5-flash")
+            expand_instruction = (
+                "You are an expert prompt engineer for AI image generators (FLUX). "
+                "Translate the user's brief request into a highly detailed, vivid English prompt. "
+                "Describe the subject accurately (if they asked for a car/машина, describe a car, not people), "
+                "the setting, lighting, materials, camera angle, realistic texture, cinematic aesthetic. "
+                "Output ONLY the final descriptive English prompt text, no explanations, no quotes, no extra conversational words."
+            )
+            resp = client.models.generate_content(
+                model=m_name,
+                contents=[types.Content(role="user", parts=[types.Part.from_text(text=clean_prompt)])],
+                config=types.GenerateContentConfig(
+                    system_instruction=expand_instruction,
+                    temperature=0.7,
+                ),
+            )
+            expanded = _extract_text(resp)
+            if expanded and len(expanded) > 5:
+                english_prompt = expanded
+        except Exception:
+            pass
+
+    encoded = urllib.parse.quote(english_prompt)
+    seed = int(time.time() * 1000) % 1000000
     img_url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&model=flux&nologo=true&enhance=true&seed={seed}"
 
-    return f"""Сгенерировано по запросу: *{clean_prompt}*
+    return f"""Сгенерировано по запросу: *«{clean_prompt}»*
 
 <div style="margin-top:10px;">
-    <img src="{img_url}" alt="{clean_prompt}" style="width:100%; max-width:520px; border-radius:14px; display:block; margin-bottom:10px; border: 1px solid rgba(255,255,255,0.12);" />
-    <a href="{img_url}" target="_blank" download="rubinov_image.jpg" style="display:inline-flex; align-items:center; gap:6px; background: rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15); color:#fff; padding:8px 14px; border-radius:10px; font-size:12px; text-decoration:none; font-weight:600;">Открыть в полном размере</a>
+    <img src="{img_url}" alt="{clean_prompt}" style="width:100%; max-width:540px; border-radius:14px; display:block; margin-bottom:10px; border: 1px solid rgba(255,255,255,0.12); box-shadow: 0 8px 24px rgba(0,0,0,0.4);" />
+    <a href="{img_url}" target="_blank" download="rubinov_image.jpg" style="display:inline-flex; align-items:center; gap:6px; background: rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15); color:#fff; padding:8px 14px; border-radius:10px; font-size:12px; text-decoration:none; font-weight:600; transition: background 0.2s;">📥 Открыть в полном размере</a>
 </div>"""
 
 
@@ -317,11 +341,12 @@ def generate_ai_response(
     file_bytes: Optional[bytes] = None,
     mime_type: Optional[str] = None,
 ) -> str:
-    lowered = prompt.lower().strip()
-    if lowered.startswith(("нарисуй", "draw", "сгенерируй картинку", "сгенерируй арт", "сгенерируй фото")):
-        return generate_image_response(prompt)
-
     api_keys = get_api_keys()
+
+    lowered = prompt.lower().strip()
+    if lowered.startswith(("нарисуй", "draw", "сгенерируй картинку", "сгенерируй арт", "сгенерируй фото", "картинка", "нарисуй:")) or lowered.endswith(("нарисуй", "нарисуй картинку", "нарисуй фото")):
+        return generate_image_response(prompt, api_keys, model_version)
+
     if not api_keys:
         raise HTTPException(status_code=500, detail="На сервере не настроен API-ключ Gemini.")
 
@@ -1308,7 +1333,7 @@ HTML_TEMPLATE = """
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v3.4</span>
+                <span style="font-size:10px; opacity:0.65;">v3.5</span>
             </div>
         </div>
     </div>
@@ -1367,9 +1392,9 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v34') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v34') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v34') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v35') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v35') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v35') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -1392,7 +1417,7 @@ HTML_TEMPLATE = """
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v34', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v35', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
@@ -1486,8 +1511,8 @@ HTML_TEMPLATE = """
         }
 
         function saveState() {
-            localStorage.setItem('rubinov_chats_v34', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v34', currentChatId);
+            localStorage.setItem('rubinov_chats_v35', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v35', currentChatId);
             renderChats();
         }
 
