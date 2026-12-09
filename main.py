@@ -1,9 +1,16 @@
 import os
 import json
 import time
+import secrets
+import urllib.parse
 import traceback
+from datetime import datetime, timezone
+from typing import Optional, List, Dict
+from contextlib import contextmanager
+
 import psycopg2
-from typing import Optional
+from psycopg2 import pool
+import httpx
 from fastapi import FastAPI, HTTPException, File, Form, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
@@ -11,219 +18,323 @@ from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from google import genai
 from google.genai import types
-import httpx
 
-app = FastAPI()
+app = FastAPI(title="Rubinov AI")
 
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["*"])
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-super-secure-secret-key-2026-xyz"),
+    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v3"),
     https_only=True,
-    same_site="lax"
+    same_site="lax",
+    max_age=60 * 60 * 24 * 30,  # 30 дней
 )
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
-    allow_headers=["*"]
+    allow_headers=["*"],
 )
 
 DATABASE_URL = os.getenv("DATABASE_URL")
-
-def get_db_connection():
-    if not DATABASE_URL:
-        raise HTTPException(status_code=500, detail="DATABASE_URL не настроена в Environment Variables.")
-    return psycopg2.connect(DATABASE_URL)
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+PAYMENT_URL = os.getenv("PAYMENT_URL", "")  # Ссылка на оплату (ЮMoney / Продамус / Tribute / Lava)
 
 SUPER_ADMIN = "8914rpwtutw@gmail.com".lower()
 INITIAL_ADMINS = [
     "egrandr123123@gmail.com",
-    "gorvov2003@gmail.com"
+    "gorvov2003@gmail.com",
 ]
 
-DEEPSEEK_DAILY_LIMIT = 10
+FREE_DAILY_LIMIT = 50
+GUEST_DAILY_LIMIT = 10
+
+# --- ПУЛ СОЕДИНЕНИЙ POSTGRESQL ---
+db_pool: Optional[pool.ThreadedConnectionPool] = None
+
+
+def init_pool():
+    global db_pool
+    if not DATABASE_URL:
+        print("ВНИМАНИЕ: DATABASE_URL не задана!")
+        return
+    if db_pool is None:
+        db_pool = pool.ThreadedConnectionPool(
+            minconn=1,
+            maxconn=15,
+            dsn=DATABASE_URL,
+            connect_timeout=10,
+        )
+
+
+@contextmanager
+def get_db():
+    if db_pool is None:
+        init_pool()
+    if db_pool is None:
+        raise HTTPException(status_code=500, detail="База данных не подключена (проверьте DATABASE_URL).")
+    conn = db_pool.getconn()
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        db_pool.putconn(conn)
+
 
 def init_db():
     try:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS users (
-                email TEXT PRIMARY KEY,
-                status TEXT DEFAULT 'free',
-                requests_count INTEGER DEFAULT 0,
-                last_reset_date TEXT DEFAULT '',
-                deepseek_requests_count INTEGER DEFAULT 0,
-                deepseek_last_reset_date TEXT DEFAULT '',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deepseek_requests_count INTEGER DEFAULT 0")
-        cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deepseek_last_reset_date TEXT DEFAULT ''")
-        
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS tickets (
-                id SERIAL PRIMARY KEY,
-                user_email TEXT NOT NULL,
-                message TEXT DEFAULT '',
-                status TEXT DEFAULT 'open',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+        with get_db() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS users (
+                        email TEXT PRIMARY KEY,
+                        status TEXT DEFAULT 'free',
+                        requests_count INTEGER DEFAULT 0,
+                        bonus_requests INTEGER DEFAULT 0,
+                        last_reset_date TEXT DEFAULT '',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_requests INTEGER DEFAULT 0")
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS ticket_messages (
-                id SERIAL PRIMARY KEY,
-                ticket_id INTEGER REFERENCES tickets(id) ON DELETE CASCADE,
-                sender TEXT NOT NULL,
-                sender_role TEXT NOT NULL,
-                message TEXT NOT NULL,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS chats (
+                        id TEXT PRIMARY KEY,
+                        user_email TEXT NOT NULL,
+                        name TEXT NOT NULL,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_email, updated_at DESC)")
 
-        cursor.execute("""
-            CREATE TABLE IF NOT EXISTS vip_requests (
-                id SERIAL PRIMARY KEY,
-                user_email TEXT NOT NULL,
-                status TEXT DEFAULT 'pending',
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-            )
-        """)
-        
-        cursor.execute("""
-            INSERT INTO users (email, status) 
-            VALUES (%s, 'admin') 
-            ON CONFLICT (email) DO UPDATE SET status = 'admin'
-        """, (SUPER_ADMIN,))
-        
-        for adm in INITIAL_ADMINS:
-            cursor.execute("""
-                INSERT INTO users (email, status) 
-                VALUES (%s, 'admin') 
-                ON CONFLICT (email) DO NOTHING
-            """, (adm.lower(),))
-        
-        conn.commit()
-        cursor.close()
-        conn.close()
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS chat_messages (
+                        id SERIAL PRIMARY KEY,
+                        chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+                        role TEXT NOT NULL,
+                        text TEXT DEFAULT '',
+                        file_name TEXT,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_msgs_chat ON chat_messages(chat_id, id ASC)")
+
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS tickets (
+                        id SERIAL PRIMARY KEY,
+                        user_email TEXT NOT NULL,
+                        message TEXT DEFAULT '',
+                        status TEXT DEFAULT 'open',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS ticket_messages (
+                        id SERIAL PRIMARY KEY,
+                        ticket_id INTEGER REFERENCES tickets(id) ON DELETE CASCADE,
+                        sender TEXT NOT NULL,
+                        sender_role TEXT NOT NULL,
+                        message TEXT NOT NULL,
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS vip_requests (
+                        id SERIAL PRIMARY KEY,
+                        user_email TEXT NOT NULL,
+                        plan TEXT DEFAULT 'vip_month',
+                        comment TEXT DEFAULT '',
+                        status TEXT DEFAULT 'pending',
+                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                    )
+                """)
+                cursor.execute("ALTER TABLE vip_requests ADD COLUMN IF NOT EXISTS plan TEXT DEFAULT 'vip_month'")
+                cursor.execute("ALTER TABLE vip_requests ADD COLUMN IF NOT EXISTS comment TEXT DEFAULT ''")
+
+                cursor.execute("""
+                    INSERT INTO users (email, status)
+                    VALUES (%s, 'admin')
+                    ON CONFLICT (email) DO UPDATE SET status = 'admin'
+                """, (SUPER_ADMIN,))
+
+                for adm in INITIAL_ADMINS:
+                    cursor.execute("""
+                        INSERT INTO users (email, status)
+                        VALUES (%s, 'admin')
+                        ON CONFLICT (email) DO NOTHING
+                    """, (adm.lower(),))
     except Exception as e:
         print(f"Ошибка инициализации БД: {e}")
 
+
+init_pool()
 init_db()
 
-def get_user_status(email: str) -> str:
+# --- АНТИ-СПАМ RATE LIMITER ---
+rate_limit_cache: Dict[str, List[float]] = {}
+
+
+def check_rate_limit(identifier: str, max_per_minute: int = 20):
+    now = time.time()
+    timestamps = rate_limit_cache.get(identifier, [])
+    timestamps = [t for t in timestamps if now - t < 60.0]
+    if len(timestamps) >= max_per_minute:
+        raise HTTPException(status_code=429, detail="Слишком много запросов. Подождите 15–20 секунд.")
+    timestamps.append(now)
+    rate_limit_cache[identifier] = timestamps
+
+
+def get_user_status(email: Optional[str]) -> str:
     if not email:
         return "guest"
-    clean_email = email.lower()
+    clean_email = email.lower().strip()
     if clean_email == SUPER_ADMIN:
         return "admin"
-    
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT status FROM users WHERE email = %s", (clean_email,))
-    row = cursor.fetchone()
-    
-    if row:
-        cursor.close()
-        conn.close()
-        return row[0]
-    
-    cursor.execute("INSERT INTO users (email, status) VALUES (%s, 'free') ON CONFLICT (email) DO NOTHING", (clean_email,))
-    conn.commit()
-    cursor.close()
-    conn.close()
-    return "free"
 
-MODELS = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-3.5-flash-lite"]
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT status FROM users WHERE email = %s", (clean_email,))
+            row = cursor.fetchone()
+            if row:
+                return row[0]
+            cursor.execute(
+                "INSERT INTO users (email, status) VALUES (%s, 'free') ON CONFLICT (email) DO NOTHING",
+                (clean_email,),
+            )
+            return "free"
+
+
+# --- КОНФИГУРАЦИЯ GEMINI С АКТУАЛЬНЫМ ПОИСКОМ ---
+MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
 current_key_idx = 0
 current_model_idx = 0
 
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
-
 PERSONA_INSTRUCTIONS = {
-    "default": "Ты Rubinov AI — передовой, точный и дружелюбный ИИ-ассистент. Отвечай структурированно, грамотным, красивым и естественным текстом.",
-    "coder": "Ты Senior Fullstack & Python архитектор. Пиши чистый, безопасный и оптимизированный код с комментариями и пояснениями.",
-    "copywriter": "Ты топовый креативный копирайтер и маркетолог. Создавай цепляющие тексты, посты и сценарии с высокой конверсией.",
-    "translator": "Ты профессиональный переводчик-синхронист. Делай точный, естественный перевод с сохранением стиля и нюансов оригинала."
+    "default": (
+        "Ты Rubinov AI — передовой, точный и дружелюбный ИИ-ассистент. "
+        "У тебя есть доступ к поиску Google в реальном времени. "
+        "Если пользователь спрашивает о погоде на сегодня, курсах валют, новостях, расписаниях или любых текущих событиях — "
+        "ОБЯЗАТЕЛЬНО используй поиск Google и давай точный, актуальный ответ с цифрами и фактами."
+    ),
+    "coder": (
+        "Ты Senior Fullstack & Python архитектор. Пиши чистый, безопасный и оптимизированный код "
+        "с пояснениями. При необходимости проверяй свежие версии библиотек через поиск."
+    ),
+    "copywriter": (
+        "Ты топовый креативный копирайтер и маркетолог. Создавай цепляющие тексты, посты и сценарии "
+        "с высокой конверсией, опираясь на актуальные тренды."
+    ),
+    "translator": (
+        "Ты профессиональный переводчик-синхронист. Делай точный, естественный перевод "
+        "с сохранением стиля, идиом и нюансов оригинала."
+    ),
 }
+
 
 def get_redirect_uri(request: Request) -> str:
     env_uri = os.getenv("REDIRECT_URI") or os.getenv("GOOGLE_REDIRECT_URI")
     if env_uri:
-        return env_uri
+        return env_uri.strip()
     return str(request.url_for("auth_google_callback"))
 
-def get_api_keys():
+
+def get_api_keys() -> List[str]:
     keys = [
         os.getenv("GEMINI_KEY_1"),
         os.getenv("GEMINI_KEY_2"),
         os.getenv("GEMINI_KEY_3"),
-        os.getenv("GEMINI_API_KEY")
+        os.getenv("GEMINI_API_KEY"),
     ]
     return [k.strip() for k in keys if k and k.strip()]
 
-def get_deepseek_api_key() -> Optional[str]:
-    key = os.getenv("DEEPSEEK_API_KEY") or os.getenv("DEEPSEEK_KEY")
-    return key.strip() if key and key.strip() else None
 
-def get_gemini_client(api_key: str):
-    return genai.Client(api_key=api_key)
-
-def get_gemini_response(prompt: str, persona: str = "default", file_bytes: Optional[bytes] = None, mime_type: Optional[str] = None) -> str:
+def generate_ai_response(
+    prompt: str,
+    persona: str = "default",
+    history: Optional[List[dict]] = None,
+    file_bytes: Optional[bytes] = None,
+    mime_type: Optional[str] = None,
+) -> str:
     global current_key_idx, current_model_idx
-    
-    lowered = prompt.lower()
-    if lowered.startswith("нарисуй") or lowered.startswith("draw") or lowered.startswith("сгенерируй"):
+
+    lowered = prompt.lower().strip()
+    if lowered.startswith(("нарисуй", "draw", "сгенерируй картинку", "сгенерируй арт", "сгенерируй фото")):
         clean_prompt = prompt
-        for prefix in ["Нарисуй:", "нарисуй:", "Нарисуй", "нарисуй", "Сгенерируй:", "сгенерируй:", "Сгенерируй", "сгенерируй", "Draw:", "draw:"]:
+        for prefix in [
+            "Сгенерируй картинку:", "сгенерируй картинку:", "Сгенерируй картинку", "сгенерируй картинку",
+            "Сгенерируй арт:", "сгенерируй арт:", "Сгенерируй фото:", "сгенерируй фото:",
+            "Нарисуй:", "нарисуй:", "Нарисуй", "нарисуй", "Draw:", "draw:"
+        ]:
             if clean_prompt.startswith(prefix):
                 clean_prompt = clean_prompt[len(prefix):].strip()
                 break
         if not clean_prompt:
-            clean_prompt = "masterpiece futuristic neon ruby cyberpunk landscape high resolution"
-        
-        import urllib.parse
+            clean_prompt = "futuristic luxury ruby crystal neon cyberpunk landscape, 8k resolution"
+
         encoded_prompt = urllib.parse.quote(clean_prompt)
-        img_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1280&height=1280&nologo=true&enhance=true"
-        
-        return f"""Вот ваше сгенерированное изображение по запросу: *"{clean_prompt}"*
+        seed = int(time.time()) % 100000
+        img_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1280&height=1280&nologo=true&enhance=true&seed={seed}"
+
+        return f"""Вот ваше сгенерированное изображение по запросу: *«{clean_prompt}»*
 
 <div style="margin-top:14px;">
-    <img src="{img_url}" alt="{clean_prompt}" style="max-width:100%; border-radius:16px; display:block; margin-bottom:12px; box-shadow: 0 14px 45px rgba(244, 63, 94, 0.3); border: 1px solid rgba(255,255,255,0.12);" />
-    <a href="{img_url}" target="_blank" download="rubinov_ai.jpg" style="display:inline-flex; align-items: center; gap: 8px; background: linear-gradient(135deg, #f43f5e, #8b5cf6); color:#fff; padding:10px 20px; border-radius:12px; font-size:12.5px; text-decoration:none; font-weight:700; box-shadow: 0 4px 20px rgba(244, 63, 94, 0.4);">📥 Скачать в высоком разрешении</a>
+    <img src="{img_url}" alt="AI Art" style="max-width:100%; border-radius:16px; display:block; margin-bottom:12px; box-shadow: 0 14px 45px rgba(244, 63, 94, 0.28); border: 1px solid rgba(255,255,255,0.12);" />
+    <a href="{img_url}" target="_blank" download="rubinov_ai.jpg" style="display:inline-flex; align-items: center; gap: 8px; background: linear-gradient(135deg, #f43f5e, #8b5cf6); color:#fff; padding:10px 20px; border-radius:12px; font-size:12.5px; text-decoration:none; font-weight:700; box-shadow: 0 4px 20px rgba(244, 63, 94, 0.35);">📥 Открыть и скачать в HD</a>
 </div>"""
 
     api_keys = get_api_keys()
     if not api_keys:
-        raise HTTPException(status_code=500, detail="API-ключи Gemini не найдены в переменных окружения.")
+        raise HTTPException(status_code=500, detail="API-ключи Gemini не настроены на сервере.")
+
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    base_instruction = PERSONA_INSTRUCTIONS.get(persona, PERSONA_INSTRUCTIONS["default"])
+    system_instruction = f"{base_instruction}\nТекущая дата и время: {now_str}."
+
+    # Формируем историю + текущий запрос
+    contents = []
+    if history:
+        for item in history[-8:]:
+            role = "user" if item.get("role") == "user" else "model"
+            txt = (item.get("text") or "").strip()
+            if txt and not txt.startswith("Вот ваше сгенерированное изображение"):
+                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
+
+    current_parts = []
+    if file_bytes and mime_type:
+        current_parts.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+    if prompt:
+        current_parts.append(types.Part.from_text(text=prompt))
+    contents.append(types.Content(role="user", parts=current_parts))
 
     num_keys = len(api_keys)
     num_models = len(MODELS)
     total_attempts = num_keys * num_models * 2
+    last_error = "Неизвестная ошибка генерации"
 
-    contents = []
-    if file_bytes and mime_type:
-        contents.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
-    if prompt:
-        contents.append(prompt)
+    # Включаем Google Search Grounding для актуальной погоды, курсов и новостей
+    search_tool = types.Tool(google_search=types.GoogleSearch())
 
-    system_instruction = PERSONA_INSTRUCTIONS.get(persona, PERSONA_INSTRUCTIONS["default"])
-    last_error = "Неизвестная ошибка"
-
-    for attempt in range(total_attempts):
+    for _ in range(total_attempts):
         active_key = api_keys[current_key_idx % num_keys]
         active_model = MODELS[current_model_idx % num_models]
 
         try:
-            client = get_gemini_client(active_key)
+            client = genai.Client(api_key=active_key)
+            config = types.GenerateContentConfig(
+                system_instruction=system_instruction,
+                tools=[search_tool] if not file_bytes else None,
+            )
             response = client.models.generate_content(
                 model=active_model,
                 contents=contents,
-                config=types.GenerateContentConfig(system_instruction=system_instruction)
+                config=config,
             )
             if response and response.text:
                 return response.text
@@ -233,58 +344,12 @@ def get_gemini_response(prompt: str, persona: str = "default", file_bytes: Optio
             if current_model_idx >= num_models:
                 current_model_idx = 0
                 current_key_idx = (current_key_idx + 1) % num_keys
-            time.sleep(0.3)
-            continue
+            time.sleep(0.25)
 
-    raise HTTPException(status_code=500, detail=f"Ошибка генерации ИИ: {last_error}")
+    raise HTTPException(status_code=500, detail=f"Сервис временно перегружен: {last_error}")
 
-async def get_deepseek_response(prompt: str, persona: str = "default", ds_mode: str = "chat") -> str:
-    api_key = get_deepseek_api_key()
-    if not api_key:
-        raise HTTPException(
-            status_code=500,
-            detail="Ключ DeepSeek не найден. Добавьте переменную окружения DEEPSEEK_API_KEY."
-        )
 
-    model_name = "deepseek-reasoner" if ds_mode == "reasoner" else "deepseek-chat"
-    system_instruction = PERSONA_INSTRUCTIONS.get(persona, PERSONA_INSTRUCTIONS["default"])
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
-
-    payload = {
-        "model": model_name,
-        "messages": [
-            {"role": "system", "content": system_instruction},
-            {"role": "user", "content": prompt or "Привет!"}
-        ],
-        "stream": False
-    }
-
-    async with httpx.AsyncClient(timeout=90.0) as client:
-        res = await client.post("https://api.deepseek.com/chat/completions", headers=headers, json=payload)
-        if res.status_code != 200:
-            try:
-                err_json = res.json()
-                err_msg = err_json.get("error", {}).get("message") or res.text
-            except Exception:
-                err_msg = res.text
-            raise HTTPException(status_code=500, detail=f"Ошибка DeepSeek API: {err_msg}")
-
-        data = res.json()
-        choices = data.get("choices", [])
-        if not choices:
-            raise HTTPException(status_code=500, detail="Пустой ответ от DeepSeek API.")
-
-        msg = choices[0].get("message", {})
-        reasoning = (msg.get("reasoning_content") or "").strip()
-        content = (msg.get("content") or "").strip()
-
-        if reasoning and content:
-            return f"<details style='margin-bottom:12px; background:rgba(56,189,248,0.08); border:1px solid rgba(56,189,248,0.25); border-radius:10px; padding:10px 12px;'><summary style='cursor:pointer; color:#7dd3fc; font-weight:700;'>🧠 Ход рассуждений DeepSeek</summary><div style='margin-top:8px; color:#cbd5e1; font-size:12.5px; white-space:pre-wrap;'>{reasoning}</div></details>\n\n{content}"
-        return content or reasoning or "Пустой ответ."
+# --- МАРШРУТЫ СТРАНИЦ И АВТОРИЗАЦИИ ---
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
@@ -300,7 +365,11 @@ def index(request: Request):
         """
     else:
         badge_class = f"badge-{status}"
-        admin_btn = '<button type="button" class="btn-admin-panel" onclick="toggleAdminModal(true)">👑 Панель админа</button>' if status == 'admin' else ''
+        admin_btn = (
+            '<button type="button" class="btn-admin-panel" onclick="toggleAdminModal(true)">👑 Панель управления</button>'
+            if status == "admin"
+            else ""
+        )
         auth_block = f"""
         {admin_btn}
         <div class="user-profile-card">
@@ -315,31 +384,48 @@ def index(request: Request):
         </div>
         """
 
-    rendered_html = HTML_TEMPLATE.replace("USER_AUTH_BLOCK", auth_block)
+    rendered_html = HTML_TEMPLATE.replace("USER_AUTH_BLOCK", auth_block).replace(
+        "PAYMENT_LINK_PLACEHOLDER", PAYMENT_URL
+    )
     return HTMLResponse(content=rendered_html)
+
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok"}
+    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}
+
 
 @app.get("/auth/google")
 def login_google(request: Request):
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(status_code=500, detail="GOOGLE_CLIENT_ID не настроен")
+    state = secrets.token_urlsafe(24)
+    request.session["oauth_state"] = state
     current_redirect_uri = get_redirect_uri(request)
-    google_auth_url = (
-        f"https://accounts.google.com/o/oauth2/v2/auth?"
-        f"client_id={GOOGLE_CLIENT_ID}&"
-        f"redirect_uri={current_redirect_uri}&"
-        f"response_type=code&"
-        f"scope=openid%20email%20profile"
-    )
-    return RedirectResponse(google_auth_url)
+    params = urllib.parse.urlencode({
+        "client_id": GOOGLE_CLIENT_ID,
+        "redirect_uri": current_redirect_uri,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "state": state,
+        "prompt": "select_account",
+    })
+    return RedirectResponse(f"https://accounts.google.com/o/oauth2/v2/auth?{params}")
+
 
 @app.get("/auth/google/callback")
-async def auth_google_callback(request: Request, code: Optional[str] = None, error: Optional[str] = None):
+async def auth_google_callback(
+    request: Request,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
     if error or not code:
-        raise HTTPException(status_code=400, detail="Ошибка авторизации Google")
+        raise HTTPException(status_code=400, detail="Авторизация через Google отменена или завершилась ошибкой.")
+
+    saved_state = request.session.pop("oauth_state", None)
+    if not saved_state or saved_state != state:
+        raise HTTPException(status_code=403, detail="Недействительный токен безопасности (CSRF). Попробуйте войти снова.")
 
     token_url = "https://oauth2.googleapis.com/token"
     current_redirect_uri = get_redirect_uri(request)
@@ -350,34 +436,37 @@ async def auth_google_callback(request: Request, code: Optional[str] = None, err
         "redirect_uri": current_redirect_uri,
         "grant_type": "authorization_code",
     }
-    
-    async with httpx.AsyncClient() as client:
+
+    async with httpx.AsyncClient(timeout=20.0) as client:
         token_res = await client.post(token_url, data=payload)
         if token_res.status_code != 200:
             raise HTTPException(status_code=400, detail="Ошибка обмена токена с Google")
-        
-        token_data = token_res.json()
-        access_token = token_data.get("access_token")
-        
+
+        access_token = token_res.json().get("access_token")
         user_res = await client.get(
             "https://www.googleapis.com/oauth2/v1/userinfo",
-            headers={"Authorization": f"Bearer {access_token}"}
+            headers={"Authorization": f"Bearer {access_token}"},
         )
         if user_res.status_code != 200:
-            raise HTTPException(status_code=400, detail="Не удалось получить профиль")
-        
-        user_info = user_res.json()
-        user_email = user_info.get("email")
+            raise HTTPException(status_code=400, detail="Не удалось получить профиль пользователя")
+
+        user_email = (user_res.json().get("email") or "").lower().strip()
+
+    if not user_email:
+        raise HTTPException(status_code=400, detail="Google не передал email аккаунта.")
 
     get_user_status(user_email)
     request.session["user_email"] = user_email
-
     return RedirectResponse(url=str(request.base_url), status_code=303)
+
 
 @app.get("/auth/logout")
 def logout(request: Request):
     request.session.clear()
     return RedirectResponse(url=str(request.base_url), status_code=303)
+
+
+# --- API СТАТУСА И СИНХРОНИЗАЦИИ ЧАТОВ В БД ---
 
 @app.get("/api/status-check")
 def status_check(request: Request):
@@ -385,146 +474,242 @@ def status_check(request: Request):
     status = get_user_status(user_email)
     is_super_admin = bool(user_email and user_email.lower() == SUPER_ADMIN)
     requests_used = 0
-    deepseek_used = 0
+    bonus_requests = 0
     today = time.strftime("%Y-%m-%d")
 
     if user_email:
-        conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute(
-            "SELECT requests_count, last_reset_date, deepseek_requests_count, deepseek_last_reset_date FROM users WHERE email = %s",
-            (user_email.lower(),)
-        )
-        row = cursor.fetchone()
-        if row:
-            if status == "free" and row[1] == today:
-                requests_used = row[0] or 0
-            if row[3] == today:
-                deepseek_used = row[2] or 0
-        cursor.close()
-        conn.close()
+        with get_db() as conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT requests_count, last_reset_date, bonus_requests FROM users WHERE email = %s",
+                    (user_email.lower(),),
+                )
+                row = cursor.fetchone()
+                if row:
+                    if row[1] == today:
+                        requests_used = row[0] or 0
+                    bonus_requests = row[2] or 0
     else:
         requests_used = int(request.cookies.get("guest_requests", "0"))
-        deepseek_used = int(request.cookies.get("guest_deepseek_requests", "0"))
 
     return {
         "status": status,
         "email": user_email,
         "is_super_admin": is_super_admin,
         "requests_used": requests_used,
-        "deepseek_used": deepseek_used,
-        "deepseek_limit": DEEPSEEK_DAILY_LIMIT
+        "daily_limit": FREE_DAILY_LIMIT if user_email else GUEST_DAILY_LIMIT,
+        "bonus_requests": bonus_requests,
     }
+
+
+@app.get("/api/chats")
+def get_user_chats(request: Request):
+    user_email = request.session.get("user_email")
+    if not user_email:
+        return {"authenticated": False, "chats": []}
+
+    clean_email = user_email.lower()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, name FROM chats WHERE user_email = %s ORDER BY updated_at DESC LIMIT 10",
+                (clean_email,),
+            )
+            chat_rows = cursor.fetchall()
+            result = []
+            for cid, cname in chat_rows:
+                cursor.execute(
+                    "SELECT role, text, file_name FROM chat_messages WHERE chat_id = %s ORDER BY id ASC LIMIT 60",
+                    (cid,),
+                )
+                msgs = [{"role": m[0], "text": m[1], "file_name": m[2]} for m in cursor.fetchall()]
+                result.append({"id": cid, "name": cname, "messages": msgs})
+
+    return {"authenticated": True, "chats": result}
+
+
+@app.post("/api/chats/create")
+async def create_user_chat(request: Request):
+    user_email = request.session.get("user_email")
+    if not user_email:
+        return {"success": True, "local": True}
+    body = await request.json()
+    chat_id = str(body.get("id") or int(time.time() * 1000))
+    name = (body.get("name") or "Новый диалог")[:60]
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO chats (id, user_email, name, updated_at)
+                VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, updated_at = CURRENT_TIMESTAMP
+                """,
+                (chat_id, user_email.lower(), name),
+            )
+    return {"success": True, "id": chat_id}
+
+
+@app.delete("/api/chats/{chat_id}")
+def delete_user_chat(chat_id: str, request: Request):
+    user_email = request.session.get("user_email")
+    if not user_email:
+        return {"success": True}
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("DELETE FROM chats WHERE id = %s AND user_email = %s", (chat_id, user_email.lower()))
+    return {"success": True}
+
+
+# --- МОНЕТИЗАЦИЯ И VIP ---
+
+@app.post("/api/vip/request")
+async def request_vip(request: Request):
+    user_email = request.session.get("user_email")
+    if not user_email:
+        raise HTTPException(status_code=401, detail="Войдите через Google для оформления тарифа.")
+
+    body = await request.json()
+    plan = (body.get("plan") or "vip_month").strip()
+    comment = (body.get("comment") or "").strip()[:300]
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM vip_requests WHERE user_email = %s AND status = 'pending'",
+                (user_email.lower(),),
+            )
+            if cursor.fetchone():
+                raise HTTPException(status_code=400, detail="У вас уже есть заявка на проверке. Администратор скоро активирует доступ.")
+
+            cursor.execute(
+                "INSERT INTO vip_requests (user_email, plan, comment, status) VALUES (%s, %s, %s, 'pending')",
+                (user_email.lower(), plan, comment),
+            )
+    return {"success": True}
+
+
+# --- АДМИН-ПАНЕЛЬ ---
 
 @app.get("/api/admin/users")
 def admin_get_users(request: Request):
-    user_email = request.session.get("user_email")
-    if get_user_status(user_email) != "admin":
+    if get_user_status(request.session.get("user_email")) != "admin":
         raise HTTPException(status_code=403, detail="Доступ запрещен")
-    
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT email, status, requests_count, created_at FROM users ORDER BY created_at DESC")
-    rows = cursor.fetchall()
-    cursor.close()
-    conn.close()
-    return {"users": [{"email": r[0], "status": r[1], "requests_count": r[2], "created_at": str(r[3])} for r in rows]}
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT email, status, requests_count, bonus_requests, created_at FROM users ORDER BY created_at DESC"
+            )
+            rows = cursor.fetchall()
+    return {
+        "users": [
+            {
+                "email": r[0],
+                "status": r[1],
+                "requests_count": r[2] or 0,
+                "bonus_requests": r[3] or 0,
+                "created_at": str(r[4]),
+            }
+            for r in rows
+        ]
+    }
+
 
 @app.post("/api/admin/update-status")
 async def admin_update_status(request: Request):
     user_email = (request.session.get("user_email") or "").lower()
     if get_user_status(user_email) != "admin":
         raise HTTPException(status_code=403, detail="Доступ запрещен")
-    
+
     body = await request.json()
-    target_email = (body.get("email") or "").lower()
+    target_email = (body.get("email") or "").lower().strip()
     new_status = body.get("status")
-    is_super_admin = (user_email == SUPER_ADMIN)
-    
-    allowed_statuses = ["free", "vip", "banned"]
-    if is_super_admin:
-        allowed_statuses.append("admin")
-        
-    if new_status not in allowed_statuses:
-        raise HTTPException(status_code=400, detail="Недопустимый статус.")
+    add_bonus = int(body.get("add_bonus") or 0)
+
     if target_email == SUPER_ADMIN:
         raise HTTPException(status_code=400, detail="Нельзя изменить статус Главного администратора!")
 
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("UPDATE users SET status = %s WHERE email = %s", (new_status, target_email))
-    conn.commit()
-    cursor.close()
-    conn.close()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            if add_bonus > 0:
+                cursor.execute(
+                    "UPDATE users SET bonus_requests = COALESCE(bonus_requests, 0) + %s WHERE email = %s",
+                    (add_bonus, target_email),
+                )
+            if new_status:
+                allowed = ["free", "vip", "banned"]
+                if user_email == SUPER_ADMIN:
+                    allowed.append("admin")
+                if new_status not in allowed:
+                    raise HTTPException(status_code=400, detail="Недопустимый статус.")
+                cursor.execute("UPDATE users SET status = %s WHERE email = %s", (new_status, target_email))
+
     return {"success": True}
 
-@app.post("/api/vip/request")
-async def request_vip(request: Request):
-    user_email = request.session.get("user_email")
-    if not user_email:
-        raise HTTPException(status_code=401, detail="Войдите через Google для отправки запроса.")
-    
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id FROM vip_requests WHERE user_email = %s AND status = 'pending'", (user_email.lower(),))
-    if cursor.fetchone():
-        cursor.close()
-        conn.close()
-        raise HTTPException(status_code=400, detail="У вас уже есть активный поданный запрос на рассмотрении.")
-    
-    cursor.execute("INSERT INTO vip_requests (user_email, status) VALUES (%s, 'pending')", (user_email.lower(),))
-    conn.commit()
-    cursor.close()
-    conn.close()
-    return {"success": True}
 
 @app.get("/api/admin/vip-requests")
 def admin_get_vip_requests(request: Request):
-    user_email = request.session.get("user_email")
-    if get_user_status(user_email) != "admin":
+    if get_user_status(request.session.get("user_email")) != "admin":
         raise HTTPException(status_code=403, detail="Доступ запрещен")
-    
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, user_email, status, created_at FROM vip_requests ORDER BY created_at DESC")
-    rows = cursor.fetchall()
-    cursor.close()
-    conn.close()
-    return {"requests": [{"id": r[0], "user_email": r[1], "status": r[2], "created_at": str(r[3])} for r in rows]}
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, user_email, plan, comment, status, created_at FROM vip_requests ORDER BY created_at DESC"
+            )
+            rows = cursor.fetchall()
+    return {
+        "requests": [
+            {
+                "id": r[0],
+                "user_email": r[1],
+                "plan": r[2] or "vip_month",
+                "comment": r[3] or "",
+                "status": r[4],
+                "created_at": str(r[5]),
+            }
+            for r in rows
+        ]
+    }
+
 
 @app.post("/api/admin/vip-requests/decide")
 async def admin_decide_vip_request(request: Request):
-    user_email = request.session.get("user_email")
-    if get_user_status(user_email) != "admin":
+    if get_user_status(request.session.get("user_email")) != "admin":
         raise HTTPException(status_code=403, detail="Доступ запрещен")
-    
+
     body = await request.json()
     req_id = body.get("request_id")
     action = body.get("action")
-    
+
     if action not in ["approve", "reject"]:
         raise HTTPException(status_code=400, detail="Неверное действие.")
-        
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT user_email FROM vip_requests WHERE id = %s", (req_id,))
-    row = cursor.fetchone()
-    if not row:
-        cursor.close()
-        conn.close()
-        raise HTTPException(status_code=404, detail="Запрос не найден.")
-        
-    target_email = row[0]
-    new_req_status = "approved" if action == "approve" else "rejected"
-    
-    cursor.execute("UPDATE vip_requests SET status = %s WHERE id = %s", (new_req_status, req_id))
-    if action == "approve":
-        cursor.execute("UPDATE users SET status = 'vip' WHERE email = %s", (target_email,))
-        
-    conn.commit()
-    cursor.close()
-    conn.close()
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT user_email, plan FROM vip_requests WHERE id = %s", (req_id,))
+            row = cursor.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Заявка не найдена.")
+
+            target_email, plan = row[0], row[1]
+            new_req_status = "approved" if action == "approve" else "rejected"
+            cursor.execute("UPDATE vip_requests SET status = %s WHERE id = %s", (new_req_status, req_id))
+
+            if action == "approve":
+                if plan == "pack_200":
+                    cursor.execute(
+                        "UPDATE users SET bonus_requests = COALESCE(bonus_requests, 0) + 200 WHERE email = %s",
+                        (target_email,),
+                    )
+                else:
+                    cursor.execute("UPDATE users SET status = 'vip' WHERE email = %s", (target_email,))
+
     return {"success": True}
+
+
+# --- ПОДДЕРЖКА (ТИКЕТЫ) ---
 
 @app.post("/api/tickets/create")
 async def create_ticket(request: Request):
@@ -535,71 +720,51 @@ async def create_ticket(request: Request):
     message = (body.get("message") or "").strip()
     if not message:
         raise HTTPException(status_code=400, detail="Сообщение не может быть пустым.")
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("INSERT INTO tickets (user_email, message, status) VALUES (%s, %s, 'open') RETURNING id", (user_email.lower(), message))
-    ticket_id = cursor.fetchone()[0]
-    cursor.execute("INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'user', %s)", (ticket_id, user_email.lower(), message))
-    conn.commit()
-    cursor.close()
-    conn.close()
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO tickets (user_email, message, status) VALUES (%s, %s, 'open') RETURNING id",
+                (user_email.lower(), message),
+            )
+            ticket_id = cursor.fetchone()[0]
+            cursor.execute(
+                "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'user', %s)",
+                (ticket_id, user_email.lower(), message),
+            )
     return {"success": True, "ticket_id": ticket_id}
 
-@app.post("/api/tickets/send-message")
-async def send_ticket_message(request: Request):
-    user_email = request.session.get("user_email")
-    if not user_email:
-        raise HTTPException(status_code=401, detail="Авторизуйтесь.")
-    body = await request.json()
-    ticket_id = body.get("ticket_id")
-    message = (body.get("message") or "").strip()
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'user', %s)", (ticket_id, user_email.lower(), message))
-    cursor.execute("UPDATE tickets SET status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = %s", (ticket_id,))
-    conn.commit()
-    cursor.close()
-    conn.close()
-    return {"success": True}
-
-@app.get("/api/tickets/messages")
-def get_ticket_messages(request: Request, ticket_id: int):
-    user_email = request.session.get("user_email")
-    if not user_email:
-        raise HTTPException(status_code=401, detail="Требуется авторизация.")
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, sender, sender_role, message, created_at FROM ticket_messages WHERE ticket_id = %s ORDER BY id ASC", (ticket_id,))
-    rows = cursor.fetchall()
-    cursor.close()
-    conn.close()
-    return {"messages": [{"id": r[0], "sender": r[1], "role": r[2], "text": r[3], "time": str(r[4])} for r in rows]}
 
 @app.get("/api/tickets/my")
 def get_my_tickets(request: Request):
     user_email = request.session.get("user_email")
     if not user_email:
         return {"tickets": []}
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, message, status, created_at FROM tickets WHERE user_email = %s ORDER BY updated_at DESC", (user_email.lower(),))
-    rows = cursor.fetchall()
-    cursor.close()
-    conn.close()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, message, status, created_at FROM tickets WHERE user_email = %s ORDER BY updated_at DESC",
+                (user_email.lower(),),
+            )
+            rows = cursor.fetchall()
     return {"tickets": [{"id": r[0], "message": r[1], "status": r[2], "created_at": str(r[3])} for r in rows]}
+
 
 @app.get("/api/admin/tickets")
 def admin_get_tickets(request: Request):
-    user_email = request.session.get("user_email")
-    if get_user_status(user_email) != "admin":
+    if get_user_status(request.session.get("user_email")) != "admin":
         raise HTTPException(status_code=403, detail="Доступ запрещен")
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("SELECT id, user_email, message, status, updated_at FROM tickets ORDER BY updated_at DESC")
-    rows = cursor.fetchall()
-    cursor.close()
-    conn.close()
-    return {"tickets": [{"id": r[0], "user_email": r[1], "message": r[2], "status": r[3], "created_at": str(r[4])} for r in rows]}
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT id, user_email, message, status, updated_at FROM tickets ORDER BY updated_at DESC")
+            rows = cursor.fetchall()
+    return {
+        "tickets": [
+            {"id": r[0], "user_email": r[1], "message": r[2], "status": r[3], "created_at": str(r[4])}
+            for r in rows
+        ]
+    }
+
 
 @app.post("/api/admin/tickets/reply")
 async def admin_reply_ticket(request: Request):
@@ -610,133 +775,132 @@ async def admin_reply_ticket(request: Request):
     ticket_id = body.get("ticket_id")
     reply = (body.get("reply") or "").strip()
     close_ticket = body.get("close", False)
-    conn = get_db_connection()
-    cursor = conn.cursor()
-    if reply:
-        cursor.execute("INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'admin', %s)", (ticket_id, user_email.lower(), reply))
-    new_status = "closed" if close_ticket else "replied"
-    cursor.execute("UPDATE tickets SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s", (new_status, ticket_id))
-    conn.commit()
-    cursor.close()
-    conn.close()
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            if reply:
+                cursor.execute(
+                    "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'admin', %s)",
+                    (ticket_id, user_email.lower(), reply),
+                )
+            new_status = "closed" if close_ticket else "replied"
+            cursor.execute(
+                "UPDATE tickets SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                (new_status, ticket_id),
+            )
     return {"success": True}
+
+
+# --- ГЛАВНЫЙ ЭНДПОИНТ ЧАТА (ТОЛЬКО GEMINI + ПОИСК) ---
 
 @app.post("/api/chat")
 async def chat_endpoint(
     request: Request,
     prompt: str = Form(""),
     persona: str = Form("default"),
-    provider: str = Form("gemini"),
-    ds_mode: str = Form("chat"),
-    file: Optional[UploadFile] = File(None)
+    chat_id: str = Form(""),
+    history_json: str = Form("[]"),
+    file: Optional[UploadFile] = File(None),
 ):
     try:
-        provider_clean = (provider or "gemini").lower()
-        if provider_clean not in ("gemini", "deepseek"):
-            provider_clean = "gemini"
-
-        ds_mode_clean = (ds_mode or "chat").lower()
-        if ds_mode_clean not in ("chat", "reasoner"):
-            ds_mode_clean = "chat"
-
         user_email = request.session.get("user_email")
-        clean_email = (user_email or "").lower()
-        is_super_admin = (clean_email == SUPER_ADMIN)
-        status = get_user_status(user_email)
+        clean_email = (user_email or "").lower().strip()
+        client_ip = request.client.host if request.client else "unknown"
+        check_rate_limit(clean_email or client_ip, max_per_minute=20)
 
+        status = get_user_status(user_email)
         if status == "banned":
             raise HTTPException(status_code=403, detail="Ваш аккаунт заблокирован администратором.")
 
-        if provider_clean == "deepseek":
+        if not prompt.strip() and not file:
+            raise HTTPException(status_code=400, detail="Введите текст запроса или прикрепите изображение.")
+
+        # Проверка лимитов и списание запросов
+        if not user_email:
+            guest_count = int(request.cookies.get("guest_requests", "0"))
+            if guest_count >= GUEST_DAILY_LIMIT:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"Лимит гостя исчерпан ({GUEST_DAILY_LIMIT} запросов). Войдите через Google, чтобы получить 50 запросов в день!",
+                )
             if file:
-                raise HTTPException(status_code=400, detail="DeepSeek текстовая модель не принимает изображения напрямую.")
-            if not is_super_admin:
-                if not user_email:
-                    guest_ds_count = int(request.cookies.get("guest_deepseek_requests", "0"))
-                    if guest_ds_count >= DEEPSEEK_DAILY_LIMIT:
-                        raise HTTPException(
-                            status_code=403,
-                            detail=f"Лимит запросов к DeepSeek исчерпан ({DEEPSEEK_DAILY_LIMIT}). Войдите через Google."
-                        )
-                else:
-                    today = time.strftime("%Y-%m-%d")
-                    conn = get_db_connection()
-                    cursor = conn.cursor()
+                raise HTTPException(status_code=403, detail="Загрузка изображений доступна после входа и активации VIP.")
+        elif status == "free":
+            if file:
+                raise HTTPException(status_code=403, detail="Анализ фотографий и скриншотов доступен на тарифе VIP.")
+
+            today = time.strftime("%Y-%m-%d")
+            with get_db() as conn:
+                with conn.cursor() as cursor:
                     cursor.execute(
-                        "SELECT deepseek_requests_count, deepseek_last_reset_date FROM users WHERE email = %s",
-                        (clean_email,)
+                        "SELECT requests_count, last_reset_date, bonus_requests FROM users WHERE email = %s",
+                        (clean_email,),
                     )
                     row = cursor.fetchone()
-                    ds_count, ds_date = (row[0] or 0, row[1] or "") if row else (0, "")
-                    if ds_date != today:
-                        ds_count = 0
-                    if ds_count >= DEEPSEEK_DAILY_LIMIT:
-                        cursor.close()
-                        conn.close()
+                    req_count = row[0] if row else 0
+                    last_date = row[1] if row else ""
+                    bonus_req = row[2] if row else 0
+
+                    if last_date != today:
+                        req_count = 0
+                        cursor.execute(
+                            "UPDATE users SET requests_count = 0, last_reset_date = %s WHERE email = %s",
+                            (today, clean_email),
+                        )
+
+                    if req_count < FREE_DAILY_LIMIT:
+                        cursor.execute(
+                            "UPDATE users SET requests_count = %s WHERE email = %s",
+                            (req_count + 1, clean_email),
+                        )
+                    elif bonus_req > 0:
+                        cursor.execute(
+                            "UPDATE users SET bonus_requests = %s WHERE email = %s",
+                            (bonus_req - 1, clean_email),
+                        )
+                    else:
                         raise HTTPException(
                             status_code=403,
-                            detail=f"Исчерпан суточный лимит запросов к DeepSeek ({DEEPSEEK_DAILY_LIMIT} на пользователя)."
+                            detail="Суточный лимит (50 запросов) исчерпан. Подключите VIP или пакет запросов!",
                         )
-                    cursor.execute(
-                        "UPDATE users SET deepseek_requests_count = %s, deepseek_last_reset_date = %s WHERE email = %s",
-                        (ds_count + 1, today, clean_email)
-                    )
-                    conn.commit()
-                    cursor.close()
-                    conn.close()
-        else:
-            if not user_email:
-                guest_count = int(request.cookies.get("guest_requests", "0"))
-                if guest_count >= 10:
-                    raise HTTPException(status_code=403, detail="Лимит гостя исчерпан (10 запросов). Войдите через Google.")
-                if file:
-                    raise HTTPException(status_code=403, detail="Гости не могут отправлять файлы.")
-            elif status == "free":
-                if file:
-                    raise HTTPException(status_code=403, detail="Отправка файлов и фото доступна только VIP-пользователям.")
 
-                today = time.strftime("%Y-%m-%d")
-                conn = get_db_connection()
-                cursor = conn.cursor()
-                cursor.execute("SELECT requests_count, last_reset_date FROM users WHERE email = %s", (clean_email,))
-                row = cursor.fetchone()
-                req_count, last_date = (row[0], row[1]) if row else (0, "")
-                
-                if last_date != today:
-                    req_count = 0
-                    cursor.execute("UPDATE users SET requests_count = 0, last_reset_date = %s WHERE email = %s", (today, clean_email))
-                    conn.commit()
-                    
-                if req_count >= 50:
-                    cursor.close()
-                    conn.close()
-                    raise HTTPException(status_code=403, detail="Исчерпан суточный лимит (50 запросов) для Free.")
-                    
-                cursor.execute("UPDATE users SET requests_count = %s WHERE email = %s", (req_count + 1, clean_email))
-                conn.commit()
-                cursor.close()
-                conn.close()
-
-        if not prompt.strip() and not file:
-            raise HTTPException(status_code=400, detail="Запрос или файл обязателен")
-        
         file_bytes = await file.read() if file else None
         mime_type = file.content_type if file else None
+        file_name = file.filename if file else None
 
-        if provider_clean == "deepseek":
-            answer = await get_deepseek_response(prompt, persona, ds_mode_clean)
-        else:
-            answer = get_gemini_response(prompt, persona, file_bytes, mime_type)
+        try:
+            history = json.loads(history_json) if history_json else []
+        except Exception:
+            history = []
 
-        json_resp = JSONResponse(content={"response": answer, "provider": provider_clean})
+        answer = generate_ai_response(prompt, persona, history, file_bytes, mime_type)
 
+        # Сохранение переписки в БД для авторизованных пользователей
+        if user_email and chat_id:
+            chat_title = (prompt[:32] + "...") if len(prompt) > 32 else (prompt or "Изображение")
+            with get_db() as conn:
+                with conn.cursor() as cursor:
+                    cursor.execute(
+                        """
+                        INSERT INTO chats (id, user_email, name, updated_at)
+                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
+                        """,
+                        (chat_id, clean_email, chat_title),
+                    )
+                    cursor.execute(
+                        "INSERT INTO chat_messages (chat_id, role, text, file_name) VALUES (%s, 'user', %s, %s)",
+                        (chat_id, prompt, file_name),
+                    )
+                    cursor.execute(
+                        "INSERT INTO chat_messages (chat_id, role, text) VALUES (%s, 'bot', %s)",
+                        (chat_id, answer),
+                    )
+
+        json_resp = JSONResponse(content={"response": answer})
         if not user_email:
-            if provider_clean == "deepseek":
-                guest_ds_count = int(request.cookies.get("guest_deepseek_requests", "0"))
-                json_resp.set_cookie(key="guest_deepseek_requests", value=str(guest_ds_count + 1), httponly=False)
-            else:
-                guest_count = int(request.cookies.get("guest_requests", "0"))
-                json_resp.set_cookie(key="guest_requests", value=str(guest_count + 1), httponly=False)
+            guest_count = int(request.cookies.get("guest_requests", "0"))
+            json_resp.set_cookie(key="guest_requests", value=str(guest_count + 1), max_age=86400, httponly=False)
 
         return json_resp
 
@@ -746,145 +910,123 @@ async def chat_endpoint(
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Внутренняя ошибка сервера: {exc}")
 
+
+# --- HTML / CSS / JS ИНТЕРФЕЙС ---
+
 HTML_TEMPLATE = """
 <!DOCTYPE html>
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>Rubinov AI</title>
+    <title>Rubinov AI — Умный ИИ-ассистент</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <style>
         :root {
-            --bg-main: #010204;
-            --bg-sidebar: rgba(4, 6, 10, 0.96);
-            --border-color: rgba(255, 255, 255, 0.07);
+            --bg-main: #030408;
+            --bg-sidebar: rgba(7, 9, 15, 0.97);
+            --border-color: rgba(255, 255, 255, 0.08);
             --accent-primary: #f43f5e;
             --accent-secondary: #8b5cf6;
             --accent-gradient: linear-gradient(135deg, #f43f5e 0%, #8b5cf6 100%);
             --accent-soft: rgba(244, 63, 94, 0.14);
-            --accent-border: rgba(244, 63, 94, 0.38);
+            --accent-border: rgba(244, 63, 94, 0.4);
             --accent-text: #fda4af;
             --text-main: #f8fafc;
-            --text-muted: #8892b0;
-            --user-msg-bg: linear-gradient(135deg, rgba(244, 63, 94, 0.2) 0%, rgba(139, 92, 246, 0.2) 100%);
-            --bot-msg-bg: rgba(8, 11, 18, 0.9);
-            --scrollbar-thumb: rgba(255, 255, 255, 0.12);
-        }
-
-        body.theme-deepseek {
-            --bg-main: #02060d;
-            --bg-sidebar: rgba(4, 10, 20, 0.97);
-            --border-color: rgba(56, 189, 248, 0.14);
-            --accent-primary: #38bdf8;
-            --accent-secondary: #0284c7;
-            --accent-gradient: linear-gradient(135deg, #38bdf8 0%, #0284c7 100%);
-            --accent-soft: rgba(56, 189, 248, 0.15);
-            --accent-border: rgba(56, 189, 248, 0.45);
-            --accent-text: #7dd3fc;
-            --text-muted: #7fa2be;
-            --user-msg-bg: linear-gradient(135deg, rgba(56, 189, 248, 0.22) 0%, rgba(2, 132, 199, 0.22) 100%);
-            --bot-msg-bg: rgba(6, 14, 28, 0.92);
+            --text-muted: #94a3b8;
+            --user-msg-bg: linear-gradient(135deg, rgba(244, 63, 94, 0.22) 0%, rgba(139, 92, 246, 0.22) 100%);
+            --bot-msg-bg: rgba(11, 15, 25, 0.92);
         }
 
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Plus Jakarta Sans', -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
-        html, body { height: 100%; height: 100dvh; overflow: hidden; background: var(--bg-main); color: var(--text-main); transition: background 0.35s ease, color 0.35s ease; }
+        html, body { height: 100%; height: 100dvh; overflow: hidden; background: var(--bg-main); color: var(--text-main); }
         body { display: flex; position: relative; }
 
         body::before {
-            content: ''; position: fixed; top: -15vh; left: 5vw; width: 45vw; height: 45vh;
-            background: radial-gradient(circle, var(--accent-soft) 0%, transparent 72%);
-            z-index: 0; pointer-events: none; filter: blur(90px); transition: background 0.35s ease;
+            content: ''; position: fixed; top: -15vh; left: 10vw; width: 45vw; height: 45vh;
+            background: radial-gradient(circle, rgba(244, 63, 94, 0.12) 0%, transparent 72%);
+            z-index: 0; pointer-events: none; filter: blur(95px);
         }
 
         ::-webkit-scrollbar { width: 4px; height: 4px; }
         ::-webkit-scrollbar-track { background: transparent; }
-        ::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: 20px; }
+        ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 20px; }
 
         #sidebar-overlay {
-            display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100dvh;
-            background: rgba(1, 2, 4, 0.82); backdrop-filter: blur(8px); z-index: 40; opacity: 0; transition: opacity 0.3s ease;
+            display: none; position: fixed; inset: 0;
+            background: rgba(2, 3, 7, 0.82); backdrop-filter: blur(8px); z-index: 40;
         }
-        #sidebar-overlay.active { display: block; opacity: 1; }
+        #sidebar-overlay.active { display: block; }
 
-        #sidebar { 
-            width: 280px; min-width: 280px; background: var(--bg-sidebar); backdrop-filter: blur(30px);
-            -webkit-backdrop-filter: blur(30px); border-right: 1px solid var(--border-color); 
-            display: flex; flex-direction: column; padding: 18px 12px; z-index: 50; height: 100dvh;
-            transition: transform 0.3s cubic-bezier(0.16, 1, 0.3, 1), margin-left 0.3s cubic-bezier(0.16, 1, 0.3, 1), background 0.35s ease, border-color 0.35s ease;
+        #sidebar {
+            width: 280px; min-width: 280px; background: var(--bg-sidebar); backdrop-filter: blur(28px);
+            border-right: 1px solid var(--border-color); display: flex; flex-direction: column;
+            padding: 18px 12px; z-index: 50; height: 100dvh;
+            transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), margin-left 0.28s cubic-bezier(0.16, 1, 0.3, 1);
             box-shadow: 20px 0 50px rgba(0, 0, 0, 0.65);
         }
         body.sidebar-collapsed #sidebar { margin-left: -280px; }
 
         .brand { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 16px; padding: 0 4px; }
         .brand-left { display: flex; align-items: center; gap: 10px; }
-        .brand-logo-svg { width: 32px; height: 32px; filter: drop-shadow(0 0 12px var(--accent-soft)); flex-shrink: 0; transition: filter 0.35s ease; }
-        .brand h2 { font-size: 16px; font-weight: 800; background: linear-gradient(90deg, #fff, var(--accent-text)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+        .brand-logo-svg { width: 32px; height: 32px; filter: drop-shadow(0 0 12px var(--accent-soft)); flex-shrink: 0; }
+        .brand h2 { font-size: 16.5px; font-weight: 800; background: linear-gradient(90deg, #fff, var(--accent-text)); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
         .engine-chip {
             font-size: 9.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.6px;
             padding: 3px 8px; border-radius: 8px; background: var(--accent-soft); color: var(--accent-text);
-            border: 1px solid var(--accent-border); transition: all 0.3s ease;
+            border: 1px solid var(--accent-border);
         }
 
-        .btn-new-chat { 
-            background: var(--accent-gradient); color: #ffffff; border: none; padding: 11px 14px; 
-            border-radius: 12px; font-size: 12.5px; font-weight: 700; cursor: pointer; 
-            display: flex; align-items: center; justify-content: center; gap: 7px; margin-bottom: 10px; 
-            transition: all 0.25s ease; box-shadow: 0 4px 20px var(--accent-soft);
+        .btn-new-chat {
+            background: var(--accent-gradient); color: #ffffff; border: none; padding: 11px 14px;
+            border-radius: 12px; font-size: 12.5px; font-weight: 700; cursor: pointer;
+            display: flex; align-items: center; justify-content: center; gap: 7px; margin-bottom: 10px;
+            transition: transform 0.2s, filter 0.2s; box-shadow: 0 4px 20px var(--accent-soft);
         }
         .btn-new-chat:hover { transform: translateY(-1px); filter: brightness(1.08); }
 
         .sidebar-quick-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 14px; }
         .btn-side-action {
-            background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color); color: #cbd5e1;
+            background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: #e2e8f0;
             padding: 8px; border-radius: 10px; font-size: 11px; font-weight: 600; cursor: pointer;
             display: flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.2s;
         }
         .btn-side-action:hover { background: var(--accent-soft); border-color: var(--accent-border); color: #fff; }
-        .btn-side-vip { border-color: rgba(168, 85, 247, 0.35); background: rgba(168, 85, 247, 0.08); color: #e9d5ff; }
-        body.theme-deepseek .btn-side-vip { border-color: rgba(56, 189, 248, 0.35); background: rgba(56, 189, 248, 0.1); color: #bae6fd; }
-        .btn-side-vip:hover { filter: brightness(1.15); }
+        .btn-side-vip { border-color: rgba(168, 85, 247, 0.42); background: rgba(168, 85, 247, 0.12); color: #f3e8ff; }
 
         .chats-header { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-muted); font-weight: 700; margin-bottom: 6px; padding: 0 4px; text-transform: uppercase; letter-spacing: 0.8px; }
-        
-        #chats-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; padding-right: 2px; }
-        .chat-item { 
-            background: rgba(255, 255, 255, 0.012); border: 1px solid var(--border-color); 
-            border-radius: 10px; padding: 10px 11px; font-size: 12px; color: #cbd5e1; 
-            display: flex; justify-content: space-between; align-items: center; cursor: pointer; transition: all 0.2s ease;
+        #chats-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
+        .chat-item {
+            background: rgba(255, 255, 255, 0.015); border: 1px solid var(--border-color);
+            border-radius: 10px; padding: 10px 11px; font-size: 12px; color: #cbd5e1;
+            display: flex; justify-content: space-between; align-items: center; cursor: pointer; transition: all 0.2s;
         }
-        .chat-item.active { 
-            background: var(--accent-soft); 
-            border-color: var(--accent-border); color: #ffffff;
-        }
-        .chat-item:hover { background: rgba(255, 255, 255, 0.04); border-color: var(--accent-border); color: #ffffff; }
-        .chat-item .close-btn { color: var(--text-muted); font-size: 14px; cursor: pointer; border-radius: 5px; width: 20px; height: 20px; display: flex; align-items: center; justify-content: center; }
+        .chat-item.active { background: var(--accent-soft); border-color: var(--accent-border); color: #ffffff; }
+        .chat-item:hover { background: rgba(255, 255, 255, 0.05); border-color: var(--accent-border); color: #ffffff; }
+        .chat-item .close-btn { color: var(--text-muted); font-size: 15px; cursor: pointer; border-radius: 5px; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; }
         .chat-item .close-btn:hover { color: var(--accent-text); background: var(--accent-soft); }
 
         .sidebar-footer { font-size: 11px; color: var(--text-muted); display: flex; flex-direction: column; gap: 7px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-color); }
-        .user-profile-card { background: rgba(255,255,255,0.025); border: 1px solid var(--border-color); border-radius: 11px; padding: 9px 10px; }
+        .user-profile-card { background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 11px; padding: 9px 10px; }
         .footer-info { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 0 2px; }
-        .status-dot { width: 6px; height: 6px; background: #10b981; border-radius: 50%; box-shadow: 0 0 8px rgba(16, 185, 129, 0.8); transition: all 0.3s ease; }
-        body.theme-deepseek .status-dot { background: #38bdf8; box-shadow: 0 0 8px rgba(56, 189, 248, 0.9); }
+        .status-dot { width: 6px; height: 6px; background: #10b981; border-radius: 50%; box-shadow: 0 0 8px rgba(16, 185, 129, 0.85); }
 
         .btn-google-login {
-            background: rgba(255, 255, 255, 0.045); border: 1px solid rgba(255, 255, 255, 0.12);
+            background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.14);
             color: #ffffff; padding: 9px 10px; border-radius: 10px; font-size: 12px; font-weight: 600;
-            text-decoration: none; display: flex; align-items: center; justify-content: center; gap: 7px; transition: all 0.2s ease;
+            text-decoration: none; display: flex; align-items: center; justify-content: center; gap: 7px; transition: all 0.2s;
         }
-        .btn-google-login:hover { background: rgba(255, 255, 255, 0.09); border-color: var(--accent-border); }
+        .btn-google-login:hover { background: rgba(255, 255, 255, 0.1); border-color: var(--accent-border); }
 
         .btn-admin-panel {
-            background: linear-gradient(135deg, rgba(234, 179, 8, 0.18), var(--accent-soft)); 
-            border: 1px solid rgba(234, 179, 8, 0.45);
-            color: #fde047; padding: 8px 10px; border-radius: 10px; font-size: 11.5px; font-weight: 700;
-            cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px; transition: all 0.2s ease;
-            width: 100%; margin-bottom: 6px;
+            background: linear-gradient(135deg, rgba(234, 179, 8, 0.2), var(--accent-soft));
+            border: 1px solid rgba(234, 179, 8, 0.45); color: #fde047; padding: 8px 10px;
+            border-radius: 10px; font-size: 11.5px; font-weight: 700; cursor: pointer;
+            display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; margin-bottom: 6px;
         }
-        .btn-admin-panel:hover { background: rgba(234, 179, 8, 0.28); color: #fff; }
 
         .status-badge { padding: 2px 7px; border-radius: 6px; font-size: 9.5px; font-weight: 800; text-transform: uppercase; display: inline-block; }
         .badge-vip { background: rgba(168, 85, 247, 0.25); color: #e9d5ff; border: 1px solid rgba(168,85,247,0.45); }
@@ -896,47 +1038,48 @@ HTML_TEMPLATE = """
         .badge-rejected { background: rgba(244, 63, 94, 0.22); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); }
         .badge-closed, .badge-replied { background: rgba(100, 116, 139, 0.22); color: #cbd5e1; }
 
+        /* МОДАЛЬНЫЕ ОКНА */
         #admin-modal, #user-support-modal, #vip-modal, #toast-container {
-            display: none; position: fixed; top: 0; left: 0; width: 100vw; height: 100dvh;
+            display: none; position: fixed; inset: 0;
             background: rgba(1, 2, 4, 0.85); backdrop-filter: blur(10px); z-index: 100;
             align-items: center; justify-content: center; padding: 14px;
         }
-        #toast-container { z-index: 9999; pointer-events: none; justify-content: flex-end; align-items: flex-end; padding: 20px; }
+        #toast-container { z-index: 9999; pointer-events: none; justify-content: flex-end; align-items: flex-end; padding: 20px; background: transparent; backdrop-filter: none; }
         .toast {
             background: #0f1420; border: 1px solid var(--accent-border); color: #fff; padding: 13px 20px;
             border-radius: 13px; font-size: 13px; box-shadow: 0 12px 35px rgba(0,0,0,0.6); pointer-events: auto;
-            animation: slideUp 0.3s ease; display: flex; align-items: center; gap: 8px;
+            animation: slideUp 0.25s ease;
         }
-        body.theme-deepseek .toast { background: #071324; }
-        @keyframes slideUp { from { transform: translateY(20px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+        @keyframes slideUp { from { transform: translateY(16px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 
         #admin-modal.active, #user-support-modal.active, #vip-modal.active, #toast-container.active { display: flex; }
 
         .admin-box {
-            background: #060910; border: 1px solid var(--accent-border); border-radius: 22px;
-            width: 100%; max-width: 860px; height: 84dvh; display: flex; flex-direction: column; overflow: hidden;
+            background: #070a12; border: 1px solid var(--accent-border); border-radius: 22px;
+            width: 100%; max-width: 880px; height: 85dvh; display: flex; flex-direction: column; overflow: hidden;
             box-shadow: 0 25px 65px rgba(0,0,0,0.92);
         }
         .vip-modal-box {
-            background: linear-gradient(180deg, #0c101a 0%, #030408 100%);
+            background: linear-gradient(180deg, #0d1220 0%, #05070d 100%);
             border: 1px solid var(--accent-border); border-radius: 24px;
-            width: 100%; max-width: 620px; padding: 28px; box-shadow: 0 25px 65px rgba(0,0,0,0.7);
+            width: 100%; max-width: 650px; padding: 26px; box-shadow: 0 25px 65px rgba(0,0,0,0.75);
+            max-height: 92dvh; overflow-y: auto;
         }
         .admin-header {
             padding: 15px 20px; border-bottom: 1px solid var(--border-color);
-            display: flex; justify-content: space-between; align-items: center; background: rgba(8, 12, 19, 0.92);
+            display: flex; justify-content: space-between; align-items: center; background: rgba(10, 14, 23, 0.95);
         }
         .admin-header h3 { font-size: 14.5px; color: #fff; font-weight: 700; }
-        .admin-close { background: none; border: none; color: var(--text-muted); font-size: 22px; cursor: pointer; line-height: 1; }
+        .admin-close { background: none; border: none; color: var(--text-muted); font-size: 24px; cursor: pointer; line-height: 1; padding: 2px 6px; }
         .admin-close:hover { color: var(--accent-text); }
-        
+
         .admin-nav-tabs, .admin-filters {
-            display: flex; gap: 6px; padding: 10px 18px; background: rgba(4, 6, 11, 0.96);
+            display: flex; gap: 6px; padding: 10px 18px; background: rgba(5, 7, 13, 0.96);
             border-bottom: 1px solid var(--border-color); flex-wrap: wrap;
         }
         .tab-btn, .filter-btn {
-            background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color); color: var(--text-muted);
-            padding: 6px 12px; border-radius: 9px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.2s;
+            background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: var(--text-muted);
+            padding: 6px 12px; border-radius: 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
         }
         .tab-btn.active { background: var(--accent-gradient); color: #fff; border-color: transparent; }
         .filter-btn.active { background: var(--accent-soft); border-color: var(--accent-border); color: #fff; }
@@ -945,220 +1088,188 @@ HTML_TEMPLATE = """
         .admin-table { width: 100%; border-collapse: collapse; font-size: 12px; }
         .admin-table th, .admin-table td { padding: 10px; text-align: left; border-bottom: 1px solid var(--border-color); color: #f1f5f9; }
         .admin-table th { color: var(--text-muted); font-weight: 600; background: rgba(255,255,255,0.02); }
-        .admin-actions-cell select {
+        .admin-table select {
             background: #111622; border: 1px solid var(--accent-border); color: #ffffff;
             padding: 5px 8px; border-radius: 7px; font-size: 11.5px; outline: none; cursor: pointer;
         }
 
         .ticket-card {
-            background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color);
-            border-radius: 12px; padding: 12px 14px; margin-bottom: 9px; display: flex; flex-direction: column; gap: 7px; cursor: pointer; transition: all 0.2s;
+            background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color);
+            border-radius: 12px; padding: 12px 14px; margin-bottom: 9px; display: flex; flex-direction: column; gap: 7px;
         }
-        .ticket-card:hover { border-color: var(--accent-border); background: rgba(255,255,255,0.04); }
         .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); }
-        .ticket-msg { font-size: 12.5px; color: #f1f5f9; line-height: 1.45; background: rgba(0,0,0,0.25); padding: 8px 10px; border-radius: 8px; }
+        .ticket-msg { font-size: 12.5px; color: #f1f5f9; line-height: 1.45; background: rgba(0,0,0,0.28); padding: 8px 10px; border-radius: 8px; }
 
-        .vip-features-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 16px 0; }
-        .vip-feature-card { background: rgba(255, 255, 255, 0.025); border: 1px solid var(--accent-border); padding: 12px; border-radius: 12px; display: flex; flex-direction: column; gap: 4px; }
-        .vip-feature-card strong { font-size: 12.5px; color: #fff; display: flex; align-items: center; gap: 6px; }
-        .vip-feature-card span { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
-
-        #main { flex: 1; display: flex; flex-direction: column; background: transparent; position: relative; height: 100dvh; overflow: hidden; z-index: 1; }
-        
-        #chat-header { 
-            height: 60px; min-height: 60px; border-bottom: 1px solid var(--border-color); 
-            display: flex; align-items: center; justify-content: space-between; 
-            padding: 0 22px; background: rgba(4, 6, 10, 0.78); backdrop-filter: blur(16px); z-index: 10;
-            transition: background 0.35s ease, border-color 0.35s ease;
+        /* ТАРИФЫ МОНЕТИЗАЦИИ */
+        .pricing-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 16px 0; }
+        .plan-card {
+            background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color);
+            border-radius: 14px; padding: 14px; cursor: pointer; transition: all 0.2s;
+            display: flex; flex-direction: column; justify-content: space-between; gap: 8px;
         }
-        body.theme-deepseek #chat-header { background: rgba(5, 13, 26, 0.85); }
+        .plan-card.selected {
+            background: var(--accent-soft); border-color: var(--accent-primary);
+            box-shadow: 0 8px 25px rgba(244, 63, 94, 0.2);
+        }
+        .plan-price { font-size: 18px; font-weight: 800; color: #fff; }
+        .plan-desc { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
 
-        .header-left { display: flex; align-items: center; gap: 11px; }
-        .header-right { display: flex; align-items: center; gap: 10px; }
-        .menu-toggle { 
-            background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color); 
-            color: #ffffff; border-radius: 10px; padding: 7px; cursor: pointer; display: flex; align-items: center; justify-content: center;
+        /* ОСНОВНОЙ ЭКРАН */
+        #main { flex: 1; display: flex; flex-direction: column; background: transparent; position: relative; height: 100dvh; overflow: hidden; z-index: 1; min-width: 0; }
+
+        #chat-header {
+            min-height: 58px; border-bottom: 1px solid var(--border-color);
+            display: flex; align-items: center; justify-content: space-between; gap: 10px;
+            padding: 8px 20px; background: rgba(5, 7, 13, 0.82); backdrop-filter: blur(16px); z-index: 10;
+        }
+        .header-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+        .header-right { display: flex; align-items: center; gap: 8px; }
+        .menu-toggle {
+            background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color);
+            color: #ffffff; border-radius: 10px; padding: 7px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
         }
         .menu-toggle:hover { border-color: var(--accent-border); }
-        #chat-header h3 { font-size: 14px; font-weight: 700; color: #ffffff; }
-
-        .provider-switcher {
-            display: inline-flex; align-items: center; background: rgba(255,255,255,0.03);
-            border: 1px solid var(--border-color); border-radius: 12px; padding: 3px; gap: 3px;
-        }
-        .provider-btn {
-            border: none; background: transparent; color: var(--text-muted); font-size: 11px; font-weight: 700;
-            padding: 5px 10px; border-radius: 9px; cursor: pointer; transition: all 0.2s ease; display: flex; align-items: center; gap: 5px;
-        }
-        .provider-btn.active-gemini {
-            background: linear-gradient(135deg, #f43f5e, #8b5cf6); color: #fff; box-shadow: 0 2px 12px rgba(244, 63, 94, 0.35);
-        }
-        .provider-btn.active-deepseek {
-            background: linear-gradient(135deg, #38bdf8, #0284c7); color: #fff; box-shadow: 0 2px 12px rgba(56, 189, 248, 0.4);
-        }
-
-        .ds-mode-select {
-            display: none; background: rgba(56, 189, 248, 0.1); border: 1px solid rgba(56, 189, 248, 0.38);
-            color: #bae6fd; font-size: 11px; font-weight: 700; padding: 5px 8px; border-radius: 9px; outline: none; cursor: pointer;
-        }
-        body.theme-deepseek .ds-mode-select { display: inline-block; }
-        .ds-mode-select option { background: #071324; color: #f8fafc; }
+        #chat-header h3 { font-size: 14px; font-weight: 700; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
 
         .model-pill {
             background: var(--accent-soft); border: 1px solid var(--accent-border);
-            color: var(--accent-text); padding: 4px 11px; border-radius: 18px; font-size: 11px; font-weight: 700;
-            display: flex; align-items: center; gap: 6px; transition: all 0.3s ease;
+            color: var(--accent-text); padding: 5px 12px; border-radius: 18px; font-size: 11px; font-weight: 700;
+            display: flex; align-items: center; gap: 6px; white-space: nowrap;
         }
 
-        /* Пиксельный питомец DeepSeek (пиксельный кит) в правом верхнем углу */
-        #deepseek-pixel-pet {
-            display: none; align-items: center; justify-content: center;
-            width: 38px; height: 38px; border-radius: 11px;
-            background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.48);
-            box-shadow: 0 0 18px rgba(56, 189, 248, 0.28); cursor: pointer;
-            animation: pixelSwim 2.2s steps(2, end) infinite;
-        }
-        body.theme-deepseek #deepseek-pixel-pet { display: flex; }
-        #deepseek-pixel-pet svg { width: 28px; height: 28px; shape-rendering: crispEdges; image-rendering: pixelated; }
-
-        @keyframes pixelSwim {
-            0%, 100% { transform: translateY(0px); }
-            50% { transform: translateY(-2px); }
+        #chat-container {
+            flex: 1; overflow-y: auto; padding: 20px 20px 135px 20px;
+            display: flex; flex-direction: column; gap: 18px; max-width: 960px; width: 100%; margin: 0 auto; z-index: 2;
         }
 
-        #chat-container { 
-            flex: 1; overflow-y: auto; padding: 20px 20px 120px 20px; 
-            display: flex; flex-direction: column; gap: 18px; max-width: 960px; width: 100%; margin: 0 auto; position: relative; z-index: 2;
-        }
-
-        .welcome-dashboard {
-            display: flex; flex-direction: column; gap: 16px; width: 100%; margin: auto 0; padding: 10px 0;
-            animation: fadeIn 0.35s ease;
-        }
-        @keyframes fadeIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-
+        .welcome-dashboard { display: flex; flex-direction: column; gap: 16px; width: 100%; margin: auto 0; padding: 10px 0; }
         .hero-banner {
-            background: linear-gradient(135deg, var(--accent-soft) 0%, rgba(16, 18, 28, 0.9) 65%, rgba(8, 10, 16, 0.95) 100%);
+            background: linear-gradient(135deg, var(--accent-soft) 0%, rgba(16, 19, 31, 0.92) 65%, rgba(8, 10, 17, 0.96) 100%);
             border: 1px solid var(--accent-border); border-radius: 22px; padding: 24px 26px;
             display: flex; align-items: center; justify-content: space-between; gap: 20px;
             box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
-            position: relative; overflow: hidden; transition: all 0.35s ease;
         }
-        body.theme-deepseek .hero-banner {
-            background: linear-gradient(135deg, rgba(56, 189, 248, 0.2) 0%, rgba(2, 132, 199, 0.09) 55%, rgba(5, 14, 28, 0.96) 100%);
-        }
-        .hero-text { max-width: 620px; z-index: 2; }
+        .hero-text { max-width: 620px; }
         .hero-badge {
             display: inline-flex; align-items: center; gap: 6px; background: var(--accent-soft);
             border: 1px solid var(--accent-border); color: var(--accent-text); font-size: 11px; font-weight: 700;
             padding: 4px 10px; border-radius: 20px; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.5px;
         }
         .hero-banner h1 { font-size: 24px; font-weight: 800; color: #ffffff; line-height: 1.22; margin-bottom: 8px; }
-        .hero-banner p { font-size: 13.5px; color: #cbd5e1; line-height: 1.5; }
-        .hero-ruby-art { width: 78px; height: 78px; flex-shrink: 0; filter: drop-shadow(0 0 20px var(--accent-soft)); transition: all 0.35s ease; }
+        .hero-banner p { font-size: 13.5px; color: #cbd5e1; line-height: 1.55; }
+        .hero-ruby-art { width: 78px; height: 78px; flex-shrink: 0; filter: drop-shadow(0 0 20px var(--accent-soft)); }
 
-        .msg-row { display: flex; flex-direction: column; width: 100%; z-index: 2; }
+        .quick-prompts-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+        .quick-prompt-card {
+            background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color);
+            border-radius: 14px; padding: 14px; text-align: left; cursor: pointer; transition: all 0.2s;
+            color: #e2e8f0; display: flex; flex-direction: column; gap: 4px;
+        }
+        .quick-prompt-card:hover { background: var(--accent-soft); border-color: var(--accent-border); transform: translateY(-1px); }
+        .quick-prompt-card strong { font-size: 12.5px; color: #fff; }
+        .quick-prompt-card span { font-size: 11px; color: var(--text-muted); }
+
+        .msg-row { display: flex; flex-direction: column; width: 100%; }
         .msg-row.user-row { align-items: flex-end; }
         .msg-row.bot-row { align-items: flex-start; }
 
-        .msg-user { 
-            background: var(--user-msg-bg); color: #ffffff; border: 1px solid var(--accent-border); 
-            border-radius: 18px 18px 4px 18px; padding: 12px 16px; font-size: 13.5px; line-height: 1.55; max-width: 82%; word-break: break-word; 
+        .msg-user {
+            background: var(--user-msg-bg); color: #ffffff; border: 1px solid var(--accent-border);
+            border-radius: 18px 18px 4px 18px; padding: 12px 16px; font-size: 13.5px; line-height: 1.55; max-width: 82%; word-break: break-word;
         }
-        .msg-bot { 
-            background: var(--bot-msg-bg); border: 1px solid var(--border-color); color: #e2e8f0; 
+        .msg-bot {
+            background: var(--bot-msg-bg); border: 1px solid var(--border-color); color: #e2e8f0;
             border-radius: 18px 18px 18px 4px; padding: 18px 22px; font-size: 13.5px; line-height: 1.68; max-width: 92%; word-break: break-word;
             box-shadow: 0 8px 30px rgba(0,0,0,0.3);
         }
         .msg-bot p { margin-bottom: 10px; }
         .msg-bot p:last-child { margin-bottom: 0; }
         .msg-bot ul, .msg-bot ol { margin: 8px 0 10px 20px; }
-        .msg-bot code { background: rgba(255, 255, 255, 0.07); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--accent-text); }
-        .msg-bot pre { background: #030407; padding: 14px; border-radius: 12px; overflow-x: auto; margin: 12px 0; border: 1px solid rgba(255,255,255,0.09); position: relative; }
+        .msg-bot code { background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--accent-text); }
+        .msg-bot pre { background: #040509; padding: 14px; border-radius: 12px; overflow-x: auto; margin: 12px 0; border: 1px solid rgba(255,255,255,0.1); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #e2e8f0; }
 
-        .chat-image-thumb {
-            max-width: 100%; max-height: 280px; border-radius: 12px; display: block; margin-bottom: 8px;
-            border: 1px solid rgba(255,255,255,0.15); object-fit: cover; box-shadow: 0 6px 20px rgba(0,0,0,0.45);
-        }
-
+        .chat-image-thumb { max-width: 100%; max-height: 280px; border-radius: 12px; display: block; margin-bottom: 8px; border: 1px solid rgba(255,255,255,0.15); object-fit: cover; }
         .copy-code-btn {
             position: absolute; top: 8px; right: 8px; background: rgba(255,255,255,0.08);
-            border: 1px solid rgba(255,255,255,0.12); color: #cbd5e1; font-size: 10.5px; font-weight: 600;
-            padding: 4px 9px; border-radius: 7px; cursor: pointer; transition: all 0.2s;
+            border: 1px solid rgba(255,255,255,0.14); color: #cbd5e1; font-size: 10.5px; font-weight: 600;
+            padding: 4px 9px; border-radius: 7px; cursor: pointer;
         }
         .copy-code-btn:hover { background: var(--accent-soft); color: #fff; border-color: var(--accent-border); }
-
         .file-preview-tag { display: inline-flex; align-items: center; gap: 6px; background: var(--accent-soft); padding: 4px 9px; border-radius: 8px; font-size: 11px; margin-bottom: 6px; color: var(--accent-text); }
 
         .loader-box {
             display: flex; align-items: center; gap: 12px; background: var(--bot-msg-bg);
             border: 1px solid var(--border-color); border-radius: 18px 18px 18px 4px; padding: 13px 18px; font-size: 13px; color: var(--text-muted);
         }
-        .spinner {
-            width: 15px; height: 15px; border: 2px solid var(--accent-soft);
-            border-top-color: var(--accent-primary); border-radius: 50%; animation: spin 0.8s linear infinite;
-        }
+        .spinner { width: 15px; height: 15px; border: 2px solid var(--accent-soft); border-top-color: var(--accent-primary); border-radius: 50%; animation: spin 0.8s linear infinite; }
         @keyframes spin { to { transform: rotate(360deg); } }
 
         #input-wrapper {
-            position: absolute; bottom: 0; left: 0; right: 0; 
+            position: absolute; bottom: 0; left: 0; right: 0;
             padding: 8px 20px 14px 20px; padding-bottom: calc(14px + env(safe-area-inset-bottom));
-            background: linear-gradient(180deg, rgba(1, 2, 4, 0) 0%, var(--bg-main) 88%);
+            background: linear-gradient(180deg, rgba(3, 4, 8, 0) 0%, var(--bg-main) 88%);
             z-index: 20;
         }
         .input-area-max { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
 
         .persona-bar { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding-bottom: 2px; }
         .persona-pill {
-            background: rgba(10, 13, 20, 0.88); border: 1px solid var(--border-color); color: var(--text-muted);
+            background: rgba(11, 15, 24, 0.9); border: 1px solid var(--border-color); color: var(--text-muted);
             padding: 5px 12px; border-radius: 20px; font-size: 11.5px; font-weight: 600; cursor: pointer;
-            white-space: nowrap; transition: all 0.2s; display: flex; align-items: center; gap: 5px;
+            white-space: nowrap; transition: all 0.2s;
         }
         .persona-pill:hover { border-color: var(--accent-border); color: #fff; }
-        .persona-pill.active {
-            background: var(--accent-soft);
-            border-color: var(--accent-border); color: #ffffff; box-shadow: 0 2px 12px var(--accent-soft);
-        }
+        .persona-pill.active { background: var(--accent-soft); border-color: var(--accent-border); color: #ffffff; }
 
-        #input-container { 
-            background: rgba(8, 11, 18, 0.95); backdrop-filter: blur(26px); 
-            border: 1px solid var(--accent-border); border-radius: 17px; 
+        #input-container {
+            background: rgba(10, 13, 22, 0.96); backdrop-filter: blur(26px);
+            border: 1px solid var(--accent-border); border-radius: 17px;
             padding: 7px 10px; display: flex; flex-direction: column; gap: 6px; box-shadow: 0 12px 35px rgba(0, 0, 0, 0.7);
-            transition: all 0.3s ease;
         }
-        body.theme-deepseek #input-container { background: rgba(6, 14, 28, 0.96); }
-        #input-container:focus-within { filter: brightness(1.05); }
         #file-info-bar { display: none; align-items: center; justify-content: space-between; background: var(--accent-soft); padding: 5px 10px; border-radius: 8px; font-size: 11px; color: var(--accent-text); }
         #file-info-bar button { background: none; border: none; color: var(--accent-text); cursor: pointer; font-size: 13px; }
 
         .input-row { display: flex; gap: 7px; align-items: center; width: 100%; }
-        .mini-btn { 
-            background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: var(--text-muted); 
-            padding: 9px; border-radius: 11px; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: all 0.2s;
+        .mini-btn {
+            background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: var(--text-muted);
+            padding: 9px; border-radius: 11px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
         }
         .mini-btn:hover { background: var(--accent-soft); border-color: var(--accent-border); color: #fff; }
-        #prompt-input { flex: 1; background: transparent; border: none; color: #ffffff; font-size: 13.5px; outline: none; min-width: 0; padding: 5px; }
+        #prompt-input { flex: 1; background: transparent; border: none; color: #ffffff; font-size: 14px; outline: none; min-width: 0; padding: 5px; }
         #prompt-input::placeholder { color: var(--text-muted); }
-        
-        .btn-action { 
-            background: var(--accent-gradient); color: #ffffff; border: none; border-radius: 11px; 
-            padding: 10px 18px; font-size: 12.5px; font-weight: 700; cursor: pointer; flex-shrink: 0; 
-            display: flex; align-items: center; justify-content: center; min-width: 96px; transition: all 0.25s;
+
+        .btn-action {
+            background: var(--accent-gradient); color: #ffffff; border: none; border-radius: 11px;
+            padding: 10px 18px; font-size: 12.5px; font-weight: 700; cursor: pointer; flex-shrink: 0;
+            display: flex; align-items: center; justify-content: center; min-width: 96px;
         }
         .btn-action:hover { filter: brightness(1.08); }
         .btn-action.cancel-mode { background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent-text); }
 
-        @media (max-width: 768px) {
+        /* АДАПТИВ: ПЛАНШЕТЫ (до 1024px) */
+        @media (max-width: 1024px) {
             #sidebar { position: fixed; top: 0; left: 0; margin-left: 0 !important; transform: translateX(-100%); }
             #sidebar.mobile-open { transform: translateX(0); }
-            #chat-header { padding: 0 12px; }
-            #chat-container { padding: 14px 14px 135px 14px; }
-            #input-wrapper { padding: 8px 12px; }
+            #chat-container { padding: 16px 16px 140px 16px; }
+            .hero-banner h1 { font-size: 21px; }
+        }
+
+        /* АДАПТИВ: СМАРТФОНЫ (до 640px) */
+        @media (max-width: 640px) {
+            #chat-header { padding: 8px 12px; }
+            #chat-header h3 { font-size: 13px; max-width: 140px; }
+            .model-pill { font-size: 10px; padding: 4px 8px; }
+            #chat-container { padding: 12px 12px 145px 12px; gap: 14px; }
+            #input-wrapper { padding: 8px 12px 12px 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
             .hero-ruby-art { display: none; }
-            .hero-banner { padding: 18px; }
-            .hero-banner h1 { font-size: 20px; }
-            .model-pill { display: none; }
+            .hero-banner { padding: 16px; border-radius: 16px; }
+            .hero-banner h1 { font-size: 18px; }
+            .quick-prompts-grid { grid-template-columns: 1fr; }
+            .pricing-grid { grid-template-columns: 1fr; }
+            .btn-action { min-width: 78px; padding: 9px 12px; font-size: 12px; }
+            .msg-user { max-width: 92%; font-size: 13px; }
+            .msg-bot { max-width: 100%; padding: 14px 15px; font-size: 13px; }
         }
     </style>
 </head>
@@ -1166,44 +1277,64 @@ HTML_TEMPLATE = """
     <div id="sidebar-overlay" onclick="toggleSidebar()"></div>
     <div id="toast-container"><div class="toast" id="toast-msg">Успешно!</div></div>
 
+    <!-- МОДАЛЬНОЕ ОКНО МОНЕТИЗАЦИИ / VIP -->
     <div id="vip-modal" onclick="if(event.target.id==='vip-modal') toggleVipModal(false)">
         <div class="vip-modal-box" onclick="event.stopPropagation()">
             <div style="display:flex; justify-content:space-between; align-items:center;">
-                <h3 style="font-size:18px; font-weight:800; color:#fff;">💎 VIP-Уровень Rubinov AI</h3>
+                <h3 style="font-size:18px; font-weight:800; color:#fff;">💎 Тарифы и VIP-доступ Rubinov AI</h3>
                 <button type="button" class="admin-close" onclick="toggleVipModal(false)">×</button>
             </div>
-            <p style="font-size:12.5px; color:#8892b0; margin-top:4px;">Получите максимальные возможности нейросети без суточных ограничений.</p>
-            
-            <div class="vip-features-grid">
-                <div class="vip-feature-card">
-                    <strong>♾ Безлимитные запросы</strong>
-                    <span>Общайтесь с Gemini без суточных лимитов.</span>
+            <p style="font-size:12.5px; color:#94a3b8; margin-top:4px;">Выберите подходящий пакет для безлимитной работы, анализа фото и приоритетной скорости.</p>
+
+            <div class="pricing-grid">
+                <div class="plan-card selected" data-plan="vip_month" onclick="selectPlan('vip_month', this)">
+                    <div>
+                        <div style="font-size:11px; font-weight:700; color:#fda4af; text-transform:uppercase;">Популярный</div>
+                        <strong style="font-size:14px; color:#fff;">VIP на 30 дней</strong>
+                    </div>
+                    <div class="plan-price">299 ₽</div>
+                    <div class="plan-desc">Безлимит запросов, загрузка фото и скриншотов, приоритет.</div>
                 </div>
-                <div class="vip-feature-card">
-                    <strong>👁 Анализ фото и вижена</strong>
-                    <span>Загружайте скриншоты, графики и документы для мгновенного разбора.</span>
+
+                <div class="plan-card" data-plan="vip_forever" onclick="selectPlan('vip_forever', this)">
+                    <div>
+                        <div style="font-size:11px; font-weight:700; color:#c084fc; text-transform:uppercase;">Максимум</div>
+                        <strong style="font-size:14px; color:#fff;">VIP Навсегда</strong>
+                    </div>
+                    <div class="plan-price">990 ₽</div>
+                    <div class="plan-desc">Пожизненный VIP-статус без ежемесячных платежей.</div>
                 </div>
-                <div class="vip-feature-card">
-                    <strong>⚡ Приоритет ИИ</strong>
-                    <span>Мгновенный ответ серверов и генерация артов в высоком разрешении.</span>
-                </div>
-                <div class="vip-feature-card">
-                    <strong>👑 Статус и поддержка</strong>
-                    <span>Эксклюзивный значок VIP и персональная помощь от администраторов.</span>
+
+                <div class="plan-card" data-plan="pack_200" onclick="selectPlan('pack_200', this)">
+                    <div>
+                        <div style="font-size:11px; font-weight:700; color:#38bdf8; text-transform:uppercase;">Пакет</div>
+                        <strong style="font-size:14px; color:#fff;">+200 запросов</strong>
+                    </div>
+                    <div class="plan-price">149 ₽</div>
+                    <div class="plan-desc">Несгораемый пакет запросов поверх суточного лимита.</div>
                 </div>
             </div>
 
-            <button type="button" class="btn-action" style="width:100%; margin-top:6px; padding: 12px; font-size:13px;" onclick="submitVipRequest()">Отправить запрос на получение VIP</button>
+            <div style="margin-bottom:12px;">
+                <label style="font-size:11.5px; color:#94a3b8; display:block; margin-bottom:5px;">Комментарий к оплате (необязательно):</label>
+                <input type="text" id="vip-payment-comment" placeholder="Например: оплатил картой, последние 4 цифры 4219" style="width:100%; background:rgba(0,0,0,0.35); border:1px solid var(--border-color); color:#fff; padding:9px 12px; border-radius:10px; font-size:12.5px; outline:none;" />
+            </div>
+
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <a id="direct-pay-link" href="PAYMENT_LINK_PLACEHOLDER" target="_blank" style="display:none; flex:1; text-align:center; background:rgba(255,255,255,0.08); border:1px solid var(--accent-border); color:#fff; padding:12px; border-radius:12px; font-size:13px; font-weight:700; text-decoration:none;">💳 Перейти к оплате</a>
+                <button type="button" class="btn-action" style="flex:1; padding:12px; font-size:13px;" onclick="submitVipRequest()">Подтвердить оплату / Запросить доступ</button>
+            </div>
         </div>
     </div>
 
+    <!-- ПОДДЕРЖКА -->
     <div id="user-support-modal" onclick="if(event.target.id==='user-support-modal') toggleUserSupportModal(false)">
         <div class="admin-box" style="max-width:540px;" onclick="event.stopPropagation()">
             <div class="admin-header">
                 <h3>🆘 Поддержка Rubinov AI</h3>
                 <button type="button" class="admin-close" onclick="toggleUserSupportModal(false)">×</button>
             </div>
-            <div class="admin-content" id="user-support-content">
+            <div class="admin-content">
                 <form onsubmit="submitUserTicket(event)" style="margin-bottom: 14px;">
                     <label style="font-size: 12px; color: var(--text-muted); display: block; margin-bottom: 6px;">Опишите ваш вопрос:</label>
                     <textarea id="user-ticket-input" style="width: 100%; background: rgba(0,0,0,0.35); border: 1px solid var(--border-color); color: #fff; padding: 10px; border-radius: 10px; font-size: 12.5px; outline: none; resize: vertical; min-height: 75px;" placeholder="Здравствуйте! У меня вопрос по..."></textarea>
@@ -1216,17 +1347,18 @@ HTML_TEMPLATE = """
         </div>
     </div>
 
+    <!-- АДМИН-ПАНЕЛЬ -->
     <div id="admin-modal" onclick="if(event.target.id==='admin-modal') toggleAdminModal(false)">
         <div class="admin-box" onclick="event.stopPropagation()">
             <div class="admin-header">
-                <h3>👑 Админ-панель Rubinov AI</h3>
+                <h3>👑 Панель управления Rubinov AI</h3>
                 <button type="button" class="admin-close" onclick="toggleAdminModal(false)">×</button>
             </div>
-            
+
             <div class="admin-nav-tabs">
                 <button type="button" class="tab-btn active" id="tab-users-btn" onclick="switchAdminTab('users')">👥 Пользователи</button>
-                <button type="button" class="tab-btn" id="tab-vip-btn" onclick="switchAdminTab('vip')">💎 Запросы VIP</button>
-                <button type="button" class="tab-btn" id="tab-tickets-btn" onclick="switchAdminTab('tickets')">💬 Поддержка</button>
+                <button type="button" class="tab-btn" id="tab-vip-btn" onclick="switchAdminTab('vip')">💎 Оплаты и VIP</button>
+                <button type="button" class="tab-btn" id="tab-tickets-btn" onclick="switchAdminTab('tickets')">💬 Тикеты</button>
             </div>
 
             <div id="admin-tab-users" style="display: flex; flex-direction: column; flex: 1; overflow: hidden;">
@@ -1242,27 +1374,26 @@ HTML_TEMPLATE = """
                             <tr>
                                 <th>Email</th>
                                 <th>Статус</th>
-                                <th>Запросы</th>
+                                <th>Запросы / Бонус</th>
                                 <th>Управление</th>
                             </tr>
                         </thead>
-                        <tbody id="admin-users-list">
-                            <tr><td colspan="4" style="text-align:center; color:var(--text-muted);">Загрузка...</td></tr>
-                        </tbody>
+                        <tbody id="admin-users-list"></tbody>
                     </table>
                 </div>
             </div>
 
             <div id="admin-tab-vip" style="display: none; flex-direction: column; flex: 1; overflow: hidden;">
-                <div class="admin-content" id="admin-vip-requests-list">Загрузка запросов...</div>
+                <div class="admin-content" id="admin-vip-requests-list"></div>
             </div>
 
             <div id="admin-tab-tickets" style="display: none; flex-direction: column; flex: 1; overflow: hidden;">
-                <div class="admin-content" id="admin-tickets-list">Загрузка тикетов...</div>
+                <div class="admin-content" id="admin-tickets-list"></div>
             </div>
         </div>
     </div>
 
+    <!-- БОКОВАЯ ПАНЕЛЬ -->
     <div id="sidebar">
         <div class="brand">
             <div class="brand-left">
@@ -1272,18 +1403,13 @@ HTML_TEMPLATE = """
                             <stop offset="0%" stop-color="#f43f5e" />
                             <stop offset="100%" stop-color="#8b5cf6" />
                         </linearGradient>
-                        <linearGradient id="dsBrandGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-                            <stop offset="0%" stop-color="#38bdf8" />
-                            <stop offset="100%" stop-color="#0284c7" />
-                        </linearGradient>
                     </defs>
-                    <path id="sidebar-gem-path" d="M50 8 L88 35 L50 92 L12 35 Z" stroke="url(#brandGrad)" stroke-width="4" fill="rgba(244,63,94,0.08)" />
-                    <path id="sidebar-gem-lines" d="M12 35 L88 35 M50 8 L30 35 M50 8 L70 35 M50 92 L30 35 M50 92 L70 35" stroke="url(#brandGrad)" stroke-width="2" opacity="0.7" />
-                    <circle cx="50" cy="48" r="12" fill="currentColor" opacity="0.2" />
+                    <path d="M50 8 L88 35 L50 92 L12 35 Z" stroke="url(#brandGrad)" stroke-width="4" fill="rgba(244,63,94,0.1)" />
+                    <path d="M12 35 L88 35 M50 8 L30 35 M50 8 L70 35 M50 92 L30 35 M50 92 L70 35" stroke="url(#brandGrad)" stroke-width="2" opacity="0.75" />
                 </svg>
                 <h2>Rubinov AI</h2>
             </div>
-            <span class="engine-chip" id="sidebar-engine-chip">GEMINI</span>
+            <span class="engine-chip">LIVE WEB</span>
         </div>
 
         <button type="button" class="btn-new-chat" onclick="createNewChat()">
@@ -1296,56 +1422,29 @@ HTML_TEMPLATE = """
             <button type="button" class="btn-side-action" onclick="toggleUserSupportModal(true)">🆘 Поддержка</button>
         </div>
 
-        <div class="chats-header"><span>История чатов (<span id="chat-count">1</span>/5)</span></div>
+        <div class="chats-header"><span>История чатов (<span id="chat-count">1</span>/10)</span></div>
         <div id="chats-list"></div>
 
         <div class="sidebar-footer">
             USER_AUTH_BLOCK
             <div class="footer-info">
-                <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-engine-status">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;" id="sidebar-version-tag">v2.5 OLED</span>
+                <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span>Gemini 2.5 + Search</span></div>
+                <span style="font-size:10px; opacity:0.65;">v3.0 PRO</span>
             </div>
         </div>
     </div>
 
+    <!-- ОСНОВНАЯ ОБЛАСТЬ -->
     <div id="main">
         <div id="chat-header">
             <div class="header-left">
                 <button type="button" class="menu-toggle" onclick="toggleSidebar()" title="Меню">
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
                 </button>
-                <h3 id="current-chat-title">Новый чат</h3>
+                <h3 id="current-chat-title">Новый диалог</h3>
             </div>
             <div class="header-right">
-                <div class="provider-switcher" title="Переключение между Gemini и DeepSeek">
-                    <button type="button" class="provider-btn active-gemini" id="btn-provider-gemini" onclick="switchProvider('gemini')">✦ Gemini</button>
-                    <button type="button" class="provider-btn" id="btn-provider-deepseek" onclick="switchProvider('deepseek')">🐳 DeepSeek</button>
-                </div>
-                <select class="ds-mode-select" id="ds-mode-select" onchange="switchDsMode(this.value)" title="Режим DeepSeek">
-                    <option value="chat">Chat</option>
-                    <option value="reasoner">Reasoner</option>
-                </select>
                 <span class="model-pill" id="active-persona-badge">🤖 Универсальный</span>
-                <div id="deepseek-pixel-pet" title="Пиксельный питомец DeepSeek — нажми на меня!" onclick="petDeepSeekClick()">
-                    <svg viewBox="0 0 16 16" xmlns="http://www.w3.org/2000/svg">
-                        <!-- Фонтанчик воды -->
-                        <rect x="7" y="1" width="1" height="2" fill="#bae6fd"/>
-                        <rect x="9" y="1" width="1" height="2" fill="#bae6fd"/>
-                        <!-- Хвост кита -->
-                        <rect x="1" y="7" width="2" height="2" fill="#0284c7"/>
-                        <rect x="1" y="10" width="2" height="2" fill="#0284c7"/>
-                        <rect x="3" y="8" width="2" height="3" fill="#38bdf8"/>
-                        <!-- Тело кита -->
-                        <rect x="5" y="4" width="8" height="7" fill="#38bdf8"/>
-                        <rect x="6" y="3" width="6" height="1" fill="#7dd3fc"/>
-                        <rect x="6" y="10" width="6" height="2" fill="#bae6fd"/>
-                        <!-- Плавник -->
-                        <rect x="7" y="9" width="2" height="2" fill="#0284c7"/>
-                        <!-- Глаз -->
-                        <rect x="10" y="6" width="2" height="2" fill="#030914"/>
-                        <rect x="10" y="6" width="1" height="1" fill="#f0f9ff"/>
-                    </svg>
-                </div>
             </div>
         </div>
 
@@ -1354,10 +1453,10 @@ HTML_TEMPLATE = """
         <div id="input-wrapper">
             <div class="input-area-max">
                 <div class="persona-bar">
-                    <button type="button" class="persona-pill active" data-persona="default" onclick="selectPersona('default', '🤖 Универсальный', this)">🤖 Универсальный</button>
-                    <button type="button" class="persona-pill" data-persona="coder" onclick="selectPersona('coder', '💻 Программист', this)">💻 Программист</button>
-                    <button type="button" class="persona-pill" data-persona="copywriter" onclick="selectPersona('copywriter', '✍️ Копирайтер', this)">✍️ Копирайтер</button>
-                    <button type="button" class="persona-pill" data-persona="translator" onclick="selectPersona('translator', '🌍 Переводчик', this)">🌍 Переводчик</button>
+                    <button type="button" class="persona-pill active" onclick="selectPersona('default', '🤖 Универсальный', this)">🤖 Универсальный</button>
+                    <button type="button" class="persona-pill" onclick="selectPersona('coder', '💻 Программист', this)">💻 Программист</button>
+                    <button type="button" class="persona-pill" onclick="selectPersona('copywriter', '✍️ Копирайтер', this)">✍️ Копирайтер</button>
+                    <button type="button" class="persona-pill" onclick="selectPersona('translator', '🌍 Переводчик', this)">🌍 Переводчик</button>
                 </div>
 
                 <div id="input-container">
@@ -1367,13 +1466,13 @@ HTML_TEMPLATE = """
                     </div>
                     <div class="input-row">
                         <input type="file" id="file-input" accept="image/*" style="display: none;" onchange="handleFileSelect(event)" />
-                        <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото">
+                        <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото (VIP)">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                         </button>
-                        <button type="button" class="mini-btn" id="btn-gen-art" onclick="triggerImageGenerationPrompt()" title="Сгенерировать картинку (Gemini)">
+                        <button type="button" class="mini-btn" onclick="triggerImageGenerationPrompt()" title="Сгенерировать изображение">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
                         </button>
-                        <input type="text" id="prompt-input" placeholder="Введите ваш запрос..." onkeydown="handleKeyPress(event)" />
+                        <input type="text" id="prompt-input" placeholder="Спросите погоду, новости, код или любую задачу..." onkeydown="handleKeyPress(event)" />
                         <button type="button" class="btn-action" id="action-btn" onclick="handleActionButton()">Отправить</button>
                     </div>
                 </div>
@@ -1382,122 +1481,52 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_ds_v1') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_ds_v1') || null;
-        let currentProvider = localStorage.getItem('rubinov_provider_ds_v1') || 'deepseek';
-        let currentDsMode = localStorage.getItem('rubinov_ds_mode_v1') || 'chat';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v3') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v3') || null;
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
         let isGenerating = false;
         let currentPersona = 'default';
+        let selectedPlan = 'vip_month';
         let allUsersCache = [];
-        let allVipReqCache = [];
-        let allTicketsCache = [];
         let currentFilter = 'all';
         let myCurrentStatus = 'guest';
-        let isSuperAdmin = false;
         let windowCurrentUserEmail = '';
-        let statusDataCache = { requests_used: 0, deepseek_used: 0, deepseek_limit: 10 };
+        let statusDataCache = { requests_used: 0, daily_limit: 50, bonus_requests: 0 };
 
         const SUPER_ADMIN_EMAIL = "8914rpwtutw@gmail.com".toLowerCase();
+        const DIRECT_PAY_URL = "PAYMENT_LINK_PLACEHOLDER";
+
+        if (DIRECT_PAY_URL && DIRECT_PAY_URL.startsWith("http")) {
+            const payLink = document.getElementById('direct-pay-link');
+            payLink.style.display = 'inline-block';
+        }
 
         function showToast(text) {
             const container = document.getElementById('toast-container');
-            const toast = document.getElementById('toast-msg');
-            toast.textContent = text;
+            document.getElementById('toast-msg').textContent = text;
             container.classList.add('active');
-            setTimeout(() => container.classList.remove('active'), 2600);
+            setTimeout(() => container.classList.remove('active'), 2800);
         }
 
-        function petDeepSeekClick() {
-            const phrases = [
-                "🐳 Пиксельный кит DeepSeek на связи!",
-                "🌊 Глубокий анализ и код уже готовы!",
-                "✨ DeepSeek режим активирован!"
-            ];
-            showToast(phrases[Math.floor(Math.random() * phrases.length)]);
+        function selectPlan(planId, el) {
+            selectedPlan = planId;
+            document.querySelectorAll('.plan-card').forEach(c => c.classList.remove('selected'));
+            if (el) el.classList.add('selected');
         }
 
         function updateLimitLabel() {
             const limitEl = document.getElementById('sidebar-limit-info');
             if (!limitEl) return;
-
-            if (currentProvider === 'deepseek') {
-                if (isSuperAdmin || windowCurrentUserEmail === SUPER_ADMIN_EMAIL) {
-                    limitEl.textContent = 'DeepSeek: ♾ Безлимит';
-                    limitEl.style.color = '#38bdf8';
-                } else {
-                    const used = statusDataCache.deepseek_used || 0;
-                    const maxD = statusDataCache.deepseek_limit || 10;
-                    limitEl.textContent = `DeepSeek запросы: ${used}/${maxD}`;
-                    limitEl.style.color = '#7dd3fc';
-                }
+            if (myCurrentStatus === 'vip' || myCurrentStatus === 'admin') {
+                limitEl.textContent = '♾ Безлимит';
+                limitEl.style.color = '#c084fc';
             } else {
-                if (myCurrentStatus === 'vip' || myCurrentStatus === 'admin') {
-                    limitEl.textContent = '♾ Безлимит';
-                    limitEl.style.color = '#c084fc';
-                } else {
-                    limitEl.textContent = `Запросы: ${statusDataCache.requests_used || 0}/50`;
-                    limitEl.style.color = '#94a3b8';
-                }
+                const bonusStr = statusDataCache.bonus_requests > 0 ? ` (+${statusDataCache.bonus_requests})` : '';
+                limitEl.textContent = `Запросы: ${statusDataCache.requests_used}/${statusDataCache.daily_limit}${bonusStr}`;
+                limitEl.style.color = '#94a3b8';
             }
-        }
-
-        function applyProviderTheme(provider) {
-            const isDeepSeek = provider === 'deepseek';
-            document.body.classList.toggle('theme-deepseek', isDeepSeek);
-
-            const gemBtn = document.getElementById('btn-provider-gemini');
-            const dsBtn = document.getElementById('btn-provider-deepseek');
-            gemBtn.classList.toggle('active-gemini', !isDeepSeek);
-            dsBtn.classList.toggle('active-deepseek', isDeepSeek);
-
-            const dsModeSel = document.getElementById('ds-mode-select');
-            if (dsModeSel) dsModeSel.value = currentDsMode;
-
-            const chip = document.getElementById('sidebar-engine-chip');
-            const statusText = document.getElementById('sidebar-engine-status');
-            const verTag = document.getElementById('sidebar-version-tag');
-            const gemPath = document.getElementById('sidebar-gem-path');
-            const gemLines = document.getElementById('sidebar-gem-lines');
-            const artBtn = document.getElementById('btn-gen-art');
-
-            if (isDeepSeek) {
-                chip.textContent = 'DEEPSEEK';
-                statusText.textContent = `DeepSeek ${currentDsMode === 'reasoner' ? 'Reasoner' : 'Chat'} Online`;
-                verTag.textContent = 'DS ENGINE';
-                if (gemPath) { gemPath.setAttribute('stroke', 'url(#dsBrandGrad)'); gemPath.setAttribute('fill', 'rgba(56,189,248,0.12)'); }
-                if (gemLines) { gemLines.setAttribute('stroke', 'url(#dsBrandGrad)'); }
-                if (artBtn) artBtn.style.opacity = '0.45';
-            } else {
-                chip.textContent = 'GEMINI';
-                statusText.textContent = 'Gemini 2.5 Online';
-                verTag.textContent = 'v2.5 OLED';
-                if (gemPath) { gemPath.setAttribute('stroke', 'url(#brandGrad)'); gemPath.setAttribute('fill', 'rgba(244,63,94,0.08)'); }
-                if (gemLines) { gemLines.setAttribute('stroke', 'url(#brandGrad)'); }
-                if (artBtn) artBtn.style.opacity = '1';
-            }
-
-            updateLimitLabel();
-            const active = chats.find(c => c.id === currentChatId);
-            if (active && active.messages.length === 0) {
-                renderMessages(active.messages);
-            }
-        }
-
-        function switchProvider(provider) {
-            currentProvider = provider;
-            localStorage.setItem('rubinov_provider_ds_v1', currentProvider);
-            applyProviderTheme(currentProvider);
-            showToast(provider === 'deepseek' ? '🐳 Переключено на DeepSeek (10 запросов)' : '✦ Переключено на Gemini');
-        }
-
-        function switchDsMode(mode) {
-            currentDsMode = mode;
-            localStorage.setItem('rubinov_ds_mode_v1', currentDsMode);
-            applyProviderTheme(currentProvider);
-            showToast(mode === 'reasoner' ? '🧠 Режим DeepSeek Reasoner' : '💬 Режим DeepSeek Chat');
         }
 
         function selectPersona(key, label, btn) {
@@ -1507,28 +1536,44 @@ HTML_TEMPLATE = """
             document.getElementById('active-persona-badge').textContent = label;
         }
 
+        async function syncChatsFromServer() {
+            try {
+                const res = await fetch('/api/chats');
+                if (!res.ok) return;
+                const data = await res.json();
+                if (data.authenticated && Array.isArray(data.chats) && data.chats.length > 0) {
+                    chats = data.chats;
+                    if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
+                        currentChatId = chats[0].id;
+                    }
+                    saveState();
+                }
+            } catch (e) {}
+        }
+
         async function checkUserStatusRealtime() {
             try {
                 const res = await fetch('/api/status-check');
                 if (res.ok) {
                     const data = await res.json();
                     windowCurrentUserEmail = (data.email || '').toLowerCase();
-                    isSuperAdmin = Boolean(data.is_super_admin || windowCurrentUserEmail === SUPER_ADMIN_EMAIL);
                     statusDataCache = {
                         requests_used: data.requests_used || 0,
-                        deepseek_used: data.deepseek_used || 0,
-                        deepseek_limit: data.deepseek_limit || 10
+                        daily_limit: data.daily_limit || 50,
+                        bonus_requests: data.bonus_requests || 0
                     };
-                    if (myCurrentStatus !== 'guest' && myCurrentStatus !== data.status && myCurrentStatus !== 'unknown') {
+                    if (myCurrentStatus !== 'guest' && myCurrentStatus !== data.status) {
                         location.reload();
                     }
                     myCurrentStatus = data.status;
                     updateLimitLabel();
                 }
-            } catch(e) {}
+            } catch (e) {}
         }
-        setInterval(checkUserStatusRealtime, 8000);
+
+        setInterval(checkUserStatusRealtime, 10000);
         checkUserStatusRealtime();
+        syncChatsFromServer();
 
         if (chats.length === 0) {
             const initialChat = { id: Date.now().toString(), name: 'Новый диалог 1', messages: [] };
@@ -1540,13 +1585,13 @@ HTML_TEMPLATE = """
         }
 
         function saveState() {
-            localStorage.setItem('rubinov_chats_ds_v1', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_ds_v1', currentChatId);
+            localStorage.setItem('rubinov_chats_v3', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v3', currentChatId);
             renderChats();
         }
 
         function toggleSidebar() {
-            if (window.innerWidth <= 768) {
+            if (window.innerWidth <= 1024) {
                 document.getElementById('sidebar').classList.toggle('mobile-open');
                 document.getElementById('sidebar-overlay').classList.toggle('active');
             } else {
@@ -1560,19 +1605,24 @@ HTML_TEMPLATE = """
 
         async function submitVipRequest() {
             if (!windowCurrentUserEmail) {
-                alert('Пожалуйста, войдите через Google для отправки запроса.');
+                alert('Пожалуйста, сначала войдите через Google.');
                 return;
             }
+            const comment = document.getElementById('vip-payment-comment').value.trim();
             try {
-                const res = await fetch('/api/vip/request', { method: 'POST' });
+                const res = await fetch('/api/vip/request', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ plan: selectedPlan, comment })
+                });
                 if (res.ok) {
                     toggleVipModal(false);
-                    showToast('💎 Запрос на VIP успешно отправлен админам!');
+                    showToast('💎 Заявка отправлена! Доступ будет активирован после проверки.');
                 } else {
                     const err = await res.json();
                     alert(err.detail || 'Ошибка отправки.');
                 }
-            } catch(e) {
+            } catch (e) {
                 alert('Ошибка соединения.');
             }
         }
@@ -1589,23 +1639,18 @@ HTML_TEMPLATE = """
 
         function switchAdminTab(tab) {
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+            document.getElementById('admin-tab-users').style.display = tab === 'users' ? 'flex' : 'none';
+            document.getElementById('admin-tab-vip').style.display = tab === 'vip' ? 'flex' : 'none';
+            document.getElementById('admin-tab-tickets').style.display = tab === 'tickets' ? 'flex' : 'none';
+
             if (tab === 'users') {
                 document.getElementById('tab-users-btn').classList.add('active');
-                document.getElementById('admin-tab-users').style.display = 'flex';
-                document.getElementById('admin-tab-vip').style.display = 'none';
-                document.getElementById('admin-tab-tickets').style.display = 'none';
                 loadAdminUsers();
             } else if (tab === 'vip') {
                 document.getElementById('tab-vip-btn').classList.add('active');
-                document.getElementById('admin-tab-users').style.display = 'none';
-                document.getElementById('admin-tab-vip').style.display = 'flex';
-                document.getElementById('admin-tab-tickets').style.display = 'none';
                 loadAdminVipRequests();
             } else {
                 document.getElementById('tab-tickets-btn').classList.add('active');
-                document.getElementById('admin-tab-users').style.display = 'none';
-                document.getElementById('admin-tab-vip').style.display = 'none';
-                document.getElementById('admin-tab-tickets').style.display = 'flex';
                 loadAdminTickets();
             }
         }
@@ -1619,7 +1664,7 @@ HTML_TEMPLATE = """
                 allUsersCache = data.users;
                 renderUsersTable();
             } catch (e) {
-                tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:#fb7185;">Ошибка.</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:#fb7185;">Ошибка загрузки.</td></tr>';
             }
         }
 
@@ -1642,17 +1687,20 @@ HTML_TEMPLATE = """
                 const tr = document.createElement('tr');
                 const isSuper = (u.email.toLowerCase() === SUPER_ADMIN_EMAIL);
                 let actionHtml = isSuper ? '<span style="color:#fde047; font-weight:bold;">Главный админ</span>' : `
-                    <select onchange="updateUserStatus('${u.email}', this.value)">
-                        <option value="free" ${u.status === 'free' ? 'selected' : ''}>Free</option>
-                        <option value="vip" ${u.status === 'vip' ? 'selected' : ''}>VIP</option>
-                        <option value="admin" ${u.status === 'admin' ? 'selected' : ''}>Admin</option>
-                        <option value="banned" ${u.status === 'banned' ? 'selected' : ''}>Ban</option>
-                    </select>
+                    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
+                        <select onchange="updateUserStatus('${u.email}', this.value)">
+                            <option value="free" ${u.status === 'free' ? 'selected' : ''}>Free</option>
+                            <option value="vip" ${u.status === 'vip' ? 'selected' : ''}>VIP</option>
+                            <option value="admin" ${u.status === 'admin' ? 'selected' : ''}>Admin</option>
+                            <option value="banned" ${u.status === 'banned' ? 'selected' : ''}>Ban</option>
+                        </select>
+                        <button type="button" class="filter-btn" onclick="grantBonus('${u.email}')">+100 запр.</button>
+                    </div>
                 `;
                 tr.innerHTML = `
                     <td style="word-break:break-all;">${escapeHtml(u.email)}</td>
                     <td><span class="status-badge badge-${u.status}">${u.status}</span></td>
-                    <td><b>${u.requests_count || 0}</b></td>
+                    <td><b>${u.requests_count}</b> / +${u.bonus_requests}</td>
                     <td>${actionHtml}</td>
                 `;
                 tbody.appendChild(tr);
@@ -1660,48 +1708,47 @@ HTML_TEMPLATE = """
         }
 
         async function updateUserStatus(email, status) {
-            try {
-                await fetch('/api/admin/update-status', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ email, status })
-                });
-                showToast('Статус обновлен!');
-                loadAdminUsers();
-            } catch (e) { alert('Ошибка'); }
+            await fetch('/api/admin/update-status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email, status })
+            });
+            showToast('Статус обновлён!');
+            loadAdminUsers();
+        }
+
+        async function grantBonus(email) {
+            await fetch('/api/admin/update-status', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ email, add_bonus: 100 })
+            });
+            showToast('Начислено +100 запросов!');
+            loadAdminUsers();
         }
 
         async function loadAdminVipRequests() {
             const container = document.getElementById('admin-vip-requests-list');
-            container.innerHTML = '<div style="text-align:center; color:var(--text-muted);">Загрузка запросов...</div>';
-            try {
-                const res = await fetch('/api/admin/vip-requests');
-                const data = await res.json();
-                allVipReqCache = data.requests;
-                renderVipRequests();
-            } catch (e) {
-                container.innerHTML = '<span style="color:#fb7185;">Ошибка загрузки.</span>';
-            }
-        }
-
-        function renderVipRequests() {
-            const container = document.getElementById('admin-vip-requests-list');
+            container.innerHTML = '<div style="text-align:center; color:var(--text-muted);">Загрузка...</div>';
+            const res = await fetch('/api/admin/vip-requests');
+            const data = await res.json();
             container.innerHTML = '';
-            if (allVipReqCache.length === 0) {
-                container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:20px;">Нет активных запросов на VIP.</div>';
+            if (data.requests.length === 0) {
+                container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:20px;">Нет заявок.</div>';
                 return;
             }
-            allVipReqCache.forEach(r => {
+            data.requests.forEach(r => {
                 const card = document.createElement('div');
                 card.className = 'ticket-card';
                 card.innerHTML = `
                     <div class="ticket-header">
-                        <span><b>Запрос #${r.id}</b> | ${escapeHtml(r.user_email)}</span>
+                        <span><b>Заявка #${r.id}</b> | ${escapeHtml(r.user_email)} | Тариф: <b>${escapeHtml(r.plan)}</b></span>
                         <span class="status-badge badge-${r.status}">${r.status}</span>
                     </div>
-                    <div style="display:flex; gap:8px; margin-top:6px;">
+                    ${r.comment ? `<div class="ticket-msg">${escapeHtml(r.comment)}</div>` : ''}
+                    <div style="display:flex; gap:8px; margin-top:4px;">
                         ${r.status === 'pending' ? `
-                            <button type="button" class="btn-action" style="padding:6px 14px; font-size:11.5px;" onclick="decideVip(${r.id}, 'approve')">Принять (VIP)</button>
+                            <button type="button" class="btn-action" style="padding:6px 14px; font-size:11.5px;" onclick="decideVip(${r.id}, 'approve')">Активировать</button>
                             <button type="button" class="btn-action cancel-mode" style="padding:6px 14px; font-size:11.5px;" onclick="decideVip(${r.id}, 'reject')">Отклонить</button>
                         ` : '<span style="font-size:11.5px; color:var(--text-muted);">Обработано</span>'}
                     </div>
@@ -1711,42 +1758,38 @@ HTML_TEMPLATE = """
         }
 
         async function decideVip(requestId, action) {
-            try {
-                const res = await fetch('/api/admin/vip-requests/decide', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ request_id: requestId, action })
-                });
-                if (res.ok) {
-                    showToast(action === 'approve' ? 'Запрос одобрен, статус выдан!' : 'Запрос отклонен');
-                    loadAdminVipRequests();
-                }
-            } catch(e) {}
+            const res = await fetch('/api/admin/vip-requests/decide', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ request_id: requestId, action })
+            });
+            if (res.ok) {
+                showToast(action === 'approve' ? 'Тариф активирован!' : 'Заявка отклонена');
+                loadAdminVipRequests();
+            }
         }
 
         async function loadAdminTickets() {
             const container = document.getElementById('admin-tickets-list');
-            try {
-                const res = await fetch('/api/admin/tickets');
-                const data = await res.json();
-                container.innerHTML = '';
-                if (data.tickets.length === 0) {
-                    container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:20px;">Нет тикетов.</div>';
-                    return;
-                }
-                data.tickets.forEach(t => {
-                    const card = document.createElement('div');
-                    card.className = 'ticket-card';
-                    card.innerHTML = `
-                        <div class="ticket-header">
-                            <span><b>Тикет #${t.id}</b> | ${escapeHtml(t.user_email)}</span>
-                            <span class="status-badge badge-${t.status}">${t.status}</span>
-                        </div>
-                        <div class="ticket-msg">${escapeHtml(t.message)}</div>
-                    `;
-                    container.appendChild(card);
-                });
-            } catch (e) {}
+            const res = await fetch('/api/admin/tickets');
+            const data = await res.json();
+            container.innerHTML = '';
+            if (data.tickets.length === 0) {
+                container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:20px;">Нет тикетов.</div>';
+                return;
+            }
+            data.tickets.forEach(t => {
+                const card = document.createElement('div');
+                card.className = 'ticket-card';
+                card.innerHTML = `
+                    <div class="ticket-header">
+                        <span><b>Тикет #${t.id}</b> | ${escapeHtml(t.user_email)}</span>
+                        <span class="status-badge badge-${t.status}">${t.status}</span>
+                    </div>
+                    <div class="ticket-msg">${escapeHtml(t.message)}</div>
+                `;
+                container.appendChild(card);
+            });
         }
 
         function toggleUserSupportModal(show) {
@@ -1765,25 +1808,22 @@ HTML_TEMPLATE = """
 
         async function loadMyTickets() {
             const container = document.getElementById('user-tickets-list');
-            if (!container) return;
-            try {
-                const res = await fetch('/api/tickets/my');
-                const data = await res.json();
-                if (data.tickets.length === 0) {
-                    container.innerHTML = '<span style="color:var(--text-muted); font-size:11.5px;">Нет обращений.</span>';
-                    return;
-                }
-                container.innerHTML = '';
-                data.tickets.forEach(t => {
-                    const item = document.createElement('div');
-                    item.className = 'ticket-card';
-                    item.innerHTML = `
-                        <div class="ticket-header"><span>Тикет #${t.id}</span><span class="status-badge badge-${t.status}">${t.status}</span></div>
-                        <div class="ticket-msg">${escapeHtml(t.message)}</div>
-                    `;
-                    container.appendChild(item);
-                });
-            } catch(e) {}
+            const res = await fetch('/api/tickets/my');
+            const data = await res.json();
+            if (data.tickets.length === 0) {
+                container.innerHTML = '<span style="color:var(--text-muted); font-size:11.5px;">Нет обращений.</span>';
+                return;
+            }
+            container.innerHTML = '';
+            data.tickets.forEach(t => {
+                const item = document.createElement('div');
+                item.className = 'ticket-card';
+                item.innerHTML = `
+                    <div class="ticket-header"><span>Тикет #${t.id}</span><span class="status-badge badge-${t.status}">${t.status}</span></div>
+                    <div class="ticket-msg">${escapeHtml(t.message)}</div>
+                `;
+                container.appendChild(item);
+            });
         }
 
         async function submitUserTicket(e) {
@@ -1791,25 +1831,19 @@ HTML_TEMPLATE = """
             const input = document.getElementById('user-ticket-input');
             const message = input.value.trim();
             if (!message) return;
-            try {
-                const res = await fetch('/api/tickets/create', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ message })
-                });
-                if (res.ok) {
-                    input.value = '';
-                    loadMyTickets();
-                    showToast('Тикет отправлен!');
-                }
-            } catch(e) {}
+            const res = await fetch('/api/tickets/create', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message })
+            });
+            if (res.ok) {
+                input.value = '';
+                loadMyTickets();
+                showToast('Обращение отправлено!');
+            }
         }
 
         function checkFilePermissionAndOpen() {
-            if (currentProvider === 'deepseek') {
-                showToast('🐳 DeepSeek работает с текстовыми запросами');
-                return;
-            }
             if (myCurrentStatus === 'free' || myCurrentStatus === 'guest') {
                 toggleVipModal(true);
                 return;
@@ -1827,7 +1861,7 @@ HTML_TEMPLATE = """
                 item.className = `chat-item ${chat.id === currentChatId ? 'active' : ''}`;
                 item.onclick = () => switchChat(chat.id);
                 item.innerHTML = `
-                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:160px;">${escapeHtml(chat.name)}</span>
+                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:170px;">${escapeHtml(chat.name)}</span>
                     ${chats.length > 1 ? `<span class="close-btn" onclick="event.stopPropagation(); deleteChat('${chat.id}')">×</span>` : ''}
                 `;
                 list.appendChild(item);
@@ -1845,37 +1879,48 @@ HTML_TEMPLATE = """
             currentChatId = id;
             setGeneratingState(false);
             saveState();
-            if (window.innerWidth <= 768) toggleSidebar();
+            if (window.innerWidth <= 1024) toggleSidebar();
         }
 
-        function createNewChat() {
-            if (chats.length >= 5) {
-                alert('Достигнут лимит в 5 активных диалогов.');
+        async function createNewChat() {
+            if (chats.length >= 10) {
+                alert('Достигнут лимит в 10 активных диалогов.');
                 return;
             }
             if (activeController) activeController.abort();
-            const newChat = { id: Date.now().toString(), name: `Новый диалог ${chats.length + 1}`, messages: [] };
-            chats.push(newChat);
-            currentChatId = newChat.id;
+            const newId = Date.now().toString();
+            const newName = `Новый диалог ${chats.length + 1}`;
+            const newChat = { id: newId, name: newName, messages: [] };
+            chats.unshift(newChat);
+            currentChatId = newId;
             setGeneratingState(false);
             saveState();
-            if (window.innerWidth <= 768) toggleSidebar();
+            if (window.innerWidth <= 1024) toggleSidebar();
+
+            fetch('/api/chats/create', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: newId, name: newName })
+            }).catch(() => {});
         }
 
         function deleteChat(id) {
             chats = chats.filter(c => c.id !== id);
             if (currentChatId === id) currentChatId = chats[0].id;
             saveState();
+            fetch(`/api/chats/${id}`, { method: 'DELETE' }).catch(() => {});
         }
 
         function triggerImageGenerationPrompt() {
-            if (currentProvider === 'deepseek') {
-                showToast('🐳 Генерация картинок доступна в режиме Gemini');
-                return;
-            }
             const input = document.getElementById('prompt-input');
             input.value = "Нарисуй: ";
             input.focus();
+        }
+
+        function sendQuickPrompt(text) {
+            const input = document.getElementById('prompt-input');
+            input.value = text;
+            handleActionButton();
         }
 
         function enhanceCodeBlocks(container) {
@@ -1899,23 +1944,33 @@ HTML_TEMPLATE = """
             chatContainer.innerHTML = '';
 
             if (messages.length === 0) {
-                const isDeepSeek = currentProvider === 'deepseek';
                 const welcome = document.createElement('div');
                 welcome.className = 'welcome-dashboard';
                 welcome.innerHTML = `
                     <div class="hero-banner">
                         <div class="hero-text">
-                            <div class="hero-badge">${isDeepSeek ? '🐳 DEEPSEEK ENGINE • 10 ЗАПРОСОВ' : '✦ RUBINOV AI • GEMINI ENGINE'}</div>
-                            <h1>${isDeepSeek ? 'Готов к работе в режиме DeepSeek' : 'Чем я могу помочь вам сегодня?'}</h1>
-                            <p>${isDeepSeek
-                                ? 'Студия с поддержкой DeepSeek (Chat и Reasoner). Лимит — 10 запросов на пользователя (для супер-админа безлимит).'
-                                : 'Переключайтесь между Gemini и DeepSeek в правом верхнем углу, выбирайте роль ассистента и отправляйте запросы.'
-                            }</p>
+                            <div class="hero-badge">✦ RUBINOV AI • ПОИСК В РЕАЛЬНОМ ВРЕМЕНИ</div>
+                            <h1>Чем я могу помочь вам сегодня?</h1>
+                            <p>Актуальная погода на сегодня, свежие новости, курсы валют, программирование, генерация изображений и анализ документов.</p>
                         </div>
                         <svg class="hero-ruby-art" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M50 6 L90 34 L50 94 L10 34 Z" stroke="${isDeepSeek ? '#38bdf8' : 'url(#brandGrad)'}" stroke-width="3.5" fill="${isDeepSeek ? 'rgba(56,189,248,0.14)' : 'rgba(244,63,94,0.12)'}" />
-                            <path d="M10 34 L90 34 M50 6 L30 34 M50 6 L70 34 M50 94 L30 34 M50 94 L70 34" stroke="${isDeepSeek ? '#38bdf8' : 'url(#brandGrad)'}" stroke-width="2" opacity="0.85" />
+                            <path d="M50 6 L90 34 L50 94 L10 34 Z" stroke="url(#brandGrad)" stroke-width="3.5" fill="rgba(244,63,94,0.14)" />
+                            <path d="M10 34 L90 34 M50 6 L30 34 M50 6 L70 34 M50 94 L30 34 M50 94 L70 34" stroke="url(#brandGrad)" stroke-width="2" opacity="0.85" />
                         </svg>
+                    </div>
+                    <div class="quick-prompts-grid">
+                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Какая погода сегодня в Москве и Комсомольске-на-Амуре?')">
+                            <strong>🌤 Погода сегодня</strong>
+                            <span>Актуальный прогноз в реальном времени</span>
+                        </button>
+                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Какой сегодня курс доллара и евро к рублю?')">
+                            <strong>💱 Курсы валют</strong>
+                            <span>Свежие котировки на сегодня</span>
+                        </button>
+                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Нарисуй: футуристический ночной мегаполис с неоновым рубиновым светом')">
+                            <strong>🎨 Генерация арта</strong>
+                            <span>Создать картинку в высоком разрешении</span>
+                        </button>
                     </div>
                 `;
                 chatContainer.appendChild(welcome);
@@ -1931,7 +1986,7 @@ HTML_TEMPLATE = """
                     bubble.className = 'msg-user';
                     let html = '';
                     if (msg.file_data) {
-                        html += `<img src="${msg.file_data}" class="chat-image-thumb" alt="Загруженное фото" />`;
+                        html += `<img src="${msg.file_data}" class="chat-image-thumb" alt="Фото" />`;
                     } else if (msg.file_name) {
                         html += `<div class="file-preview-tag">📎 ${escapeHtml(msg.file_name)}</div>`;
                     }
@@ -1965,7 +2020,6 @@ HTML_TEMPLATE = """
             const file = e.target.files[0];
             if (!file) return;
             selectedFile = file;
-            
             const reader = new FileReader();
             reader.onload = function(uploadEvent) {
                 selectedFileBase64 = uploadEvent.target.result;
@@ -2012,13 +2066,14 @@ HTML_TEMPLATE = """
             const activeChat = chats.find(c => c.id === currentChatId);
             if (!activeChat) return;
 
+            const historySnapshot = activeChat.messages.slice(-8).map(m => ({ role: m.role, text: m.text }));
+
             if (activeChat.messages.length === 0 && text) {
-                activeChat.name = text.length > 22 ? text.substring(0, 22) + '...' : text;
+                activeChat.name = text.length > 26 ? text.substring(0, 26) + '...' : text;
             }
 
             const currentFile = selectedFile;
             const currentFileBase64 = selectedFileBase64;
-            const usedProvider = currentProvider;
 
             activeChat.messages.push({
                 role: 'user',
@@ -2031,15 +2086,15 @@ HTML_TEMPLATE = """
             input.value = '';
             removeSelectedFile();
 
-            showLoader(usedProvider);
+            showLoader();
             setGeneratingState(true);
 
             activeController = new AbortController();
             const formData = new FormData();
             formData.append('prompt', text);
             formData.append('persona', currentPersona);
-            formData.append('provider', usedProvider);
-            formData.append('ds_mode', currentDsMode);
+            formData.append('chat_id', activeChat.id);
+            formData.append('history_json', JSON.stringify(historySnapshot));
             if (currentFile) formData.append('file', currentFile);
 
             fetch('/api/chat', {
@@ -2076,17 +2131,16 @@ HTML_TEMPLATE = """
             });
         }
 
-        function showLoader(provider) {
+        function showLoader() {
             removeLoader();
             const container = document.getElementById('chat-container');
             const loaderRow = document.createElement('div');
             loaderRow.className = 'msg-row bot-row';
             loaderRow.id = 'active-loader';
-            const label = provider === 'deepseek' ? 'DeepSeek думает...' : 'Rubinov AI думает...';
             loaderRow.innerHTML = `
                 <div class="loader-box">
                     <div class="spinner"></div>
-                    <span>${label}</span>
+                    <span>Rubinov AI ищет данные и формирует ответ...</span>
                 </div>
             `;
             container.appendChild(loaderRow);
@@ -2108,7 +2162,6 @@ HTML_TEMPLATE = """
                 .replace(/'/g, "&#039;");
         }
 
-        applyProviderTheme(currentProvider);
         renderChats();
     </script>
 </body>
