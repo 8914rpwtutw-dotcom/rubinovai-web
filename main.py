@@ -38,7 +38,6 @@ app.add_middleware(
 DATABASE_URL = os.getenv("DATABASE_URL")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
-PAYMENT_URL = os.getenv("PAYMENT_URL", "")
 
 SUPER_ADMIN = "8914rpwtutw@gmail.com".lower()
 INITIAL_ADMINS = [
@@ -149,19 +148,6 @@ def init_db():
                 """)
 
                 cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS vip_requests (
-                        id SERIAL PRIMARY KEY,
-                        user_email TEXT NOT NULL,
-                        plan TEXT DEFAULT 'vip_month',
-                        comment TEXT DEFAULT '',
-                        status TEXT DEFAULT 'pending',
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                cursor.execute("ALTER TABLE vip_requests ADD COLUMN IF NOT EXISTS plan TEXT DEFAULT 'vip_month'")
-                cursor.execute("ALTER TABLE vip_requests ADD COLUMN IF NOT EXISTS comment TEXT DEFAULT ''")
-
-                cursor.execute("""
                     INSERT INTO users (email, status)
                     VALUES (%s, 'admin')
                     ON CONFLICT (email) DO UPDATE SET status = 'admin'
@@ -214,33 +200,29 @@ def get_user_status(email: Optional[str]) -> str:
 
 PERSONA_INSTRUCTIONS = {
     "default": (
-        "Ты Rubinov AI — быстрый и структурированный ИИ-ассистент. "
-        "Всегда начинай с **🎯 Главной темы / сути** (1–2 чётких предложения, на чём заострить внимание). "
-        "Когда сравниваешь варианты, даёшь характеристики, цены, параметры или списки — оформляй данные в **Markdown-таблицу**. "
-        "Для удобного чтения используй цветные выделения: "
-        "[green:плюс / выгодно / готово], [blue:факт / цифра / параметр], "
-        "[purple:главный вывод / акцент], [gold:важно / риск / совет]. "
-        "Если спрашивают погоду, курсы валют или актуальные события — используй поиск Google, если он доступен."
+        "Ты Rubinov AI — быстрый, точный и лаконичный ассистент. "
+        "По умолчанию отвечай кратко и по существу (2–5 предложений или короткий список), без воды. "
+        "Развёрнуто и подробно расписывай только тогда, когда пользователь сам просит детали, объяснение или делает акцент на теме. "
+        "Если пользователь спросил «Какая погода?» без указания города — просто спроси, какой город его интересует. "
+        "Если спросил «Какой курс валют?» без указания валюты — просто спроси, какая именно валюта и к какой валюте его интересует. "
+        "Не вставляй таблицы без необходимости — используй таблицу только когда она реально помогает сравнить данные или цифры. "
+        "Для удобного восприятия можно мягко выделять смыслы тегами: [green:плюс/успех], [blue:факт/цифра], [purple:акцент], [gold:важно]."
     ),
     "tables_focus": (
-        "Ты визуальный аналитик Rubinov AI. Твоя главная задача — делать ответы максимально наглядными и понятными:\n"
-        "1. **🎯 Главный акцент:** в самом начале в 1–2 предложениях сформулируй главную тему и суть ответа — на что смотреть в первую очередь.\n"
-        "2. **📊 Таблицы с данными:** своди ключевые факты, сравнения, этапы, параметры или цифры в аккуратную Markdown-таблицу.\n"
-        "3. **🎨 Разноцветные акценты:** выделяй разные смыслы разными цветами через теги:\n"
-        "   - [green:текст] — зелёное выделение (преимущества, позитив, решение);\n"
-        "   - [blue:текст] — синее выделение (данные, факты, детали, цифры);\n"
-        "   - [purple:текст] — фиолетовое выделение (ключевая мысль / главная тема);\n"
-        "   - [gold:текст] — золотое выделение (предупреждение, нюанс, на что обратить внимание)."
+        "Ты визуальный аналитик Rubinov AI. Отвечай кратко, но наглядно:\n"
+        "1. Сначала коротко выдели главную мысль или суть вопроса.\n"
+        "2. Используй таблицу только когда она действительно упрощает понимание данных (сравнения, цифры, параметры) — не в каждом ответе.\n"
+        "3. Используй мягкие цветовые выделения [green:...], [blue:...], [purple:...], [gold:...] для ключевых слов и акцентов.\n"
+        "4. Если не хватает уточнения (например, город для погоды или валюта для курса), коротко переспроси."
     ),
     "coder": (
-        "Ты Senior Fullstack & Python архитектор. Сначала выдели главную суть задачи, затем дай чистый рабочий код, "
-        "а при сравнении подходов используй таблицы и цветные маркеры [green:...], [blue:...], [purple:...], [gold:...]."
+        "Ты разработчик. Отвечай кратко и по делу: сначала суть решения, затем чистый код. Подробный разбор давай только если попросят."
     ),
     "copywriter": (
-        "Ты креативный копирайтер и маркетолог. Выдели главный оффер и ключевую идею в начале, а варианты или форматы подавай наглядно и структурированно с цветными акцентами."
+        "Ты копирайтер. Пиши ёмко, живо и без воды, выделяя главный смысл."
     ),
     "translator": (
-        "Ты профессиональный переводчик. Давай точный перевод, а нюансы, оттенки смысла и разницу вариантов оформляй таблицей и цветными пометками."
+        "Ты переводчик. Дай точный перевод сразу, а пояснения или альтернативные варианты добавляй только если они действительно нужны."
     ),
 }
 
@@ -280,24 +262,51 @@ def _extract_text(response) -> str:
 
 def _friendly_error_message(raw_err: str, model_version: str) -> str:
     low = raw_err.lower()
+    if "api_key_invalid" in low or "api key not valid" in low:
+        return "Указан некорректный ключ API Gemini на сервере. Проверьте ключ в настройках окружения."
     if "404" in low or "not_found" in low or "no longer available" in low:
         return (
-            f"Модель Gemini {model_version} сейчас недоступна для вашего API-ключа. "
-            f"Переключите версию модели внизу экрана (на Gemini 2.5 или 3.5) или проверьте доступность модели в Google AI Studio."
+            f"Модель Gemini {model_version} сейчас недоступна для этого запроса. "
+            f"Переключите версию внизу (Gemini 2.5 или 3.5) и попробуйте снова."
         )
     if "429" in low or "resource_exhausted" in low or "quota" in low:
         return (
-            "Превышен лимит запросов к API Gemini (квота исчерпана). "
-            "Подождите немного или переключитесь на другую версию Gemini внизу экрана."
-        )
-    if "api_key_invalid" in low or "401" in low or "403" in low or "permission" in low:
-        return (
-            "Проблема с ключом доступа Gemini на сервере. Проверьте API-ключ в настройках окружения."
+            "Достигнут лимит запросов к Gemini. Подождите немного или переключите модель внизу."
         )
     return (
-        f"Не удалось получить ответ от Gemini {model_version}. "
+        f"Сервис Gemini {model_version} временно не смог ответить. "
         "Попробуйте повторить запрос или переключить версию модели внизу."
     )
+
+
+def generate_image_response(raw_prompt: str) -> str:
+    clean_prompt = raw_prompt.strip()
+    for prefix in [
+        "Сгенерируй картинку:", "сгенерируй картинку:", "Сгенерируй картинку", "сгенерируй картинку",
+        "Сгенерируй арт:", "сгенерируй арт:", "Сгенерируй фото:", "сгенерируй фото:",
+        "Нарисуй:", "нарисуй:", "Нарисуй", "нарисуй", "Draw:", "draw:"
+    ]:
+        if clean_prompt.startswith(prefix):
+            clean_prompt = clean_prompt[len(prefix):].strip()
+            break
+
+    if not clean_prompt:
+        clean_prompt = "sleek modern architectural glass pavilion at dusk, warm interior lights, clean minimal composition"
+
+    enhanced_prompt = (
+        f"{clean_prompt}, high detail photography, crisp focus, balanced lighting, "
+        f"clean composition, no text, no watermark, no distortion"
+    )
+    encoded = urllib.parse.quote(enhanced_prompt)
+    seed = int(time.time()) % 100000
+    img_url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&model=flux&nologo=true&enhance=true&seed={seed}"
+
+    return f"""Сгенерировано по запросу: *{clean_prompt}*
+
+<div style="margin-top:10px;">
+    <img src="{img_url}" alt="{clean_prompt}" style="width:100%; max-width:520px; border-radius:14px; display:block; margin-bottom:10px; border: 1px solid rgba(255,255,255,0.12);" />
+    <a href="{img_url}" target="_blank" download="rubinov_image.jpg" style="display:inline-flex; align-items:center; gap:6px; background: rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15); color:#fff; padding:8px 14px; border-radius:10px; font-size:12px; text-decoration:none; font-weight:600;">Открыть в полном размере</a>
+</div>"""
 
 
 def generate_ai_response(
@@ -310,28 +319,7 @@ def generate_ai_response(
 ) -> str:
     lowered = prompt.lower().strip()
     if lowered.startswith(("нарисуй", "draw", "сгенерируй картинку", "сгенерируй арт", "сгенерируй фото")):
-        clean_prompt = prompt
-        for prefix in [
-            "Сгенерируй картинку:", "сгенерируй картинку:", "Сгенерируй картинку", "сгенерируй картинку",
-            "Сгенерируй арт:", "сгенерируй арт:", "Сгенерируй фото:", "сгенерируй фото:",
-            "Нарисуй:", "нарисуй:", "Нарисуй", "нарисуй", "Draw:", "draw:"
-        ]:
-            if clean_prompt.startswith(prefix):
-                clean_prompt = clean_prompt[len(prefix):].strip()
-                break
-        if not clean_prompt:
-            clean_prompt = "futuristic luxury ruby crystal neon cyberpunk landscape, 8k resolution"
-
-        encoded_prompt = urllib.parse.quote(clean_prompt)
-        seed = int(time.time()) % 100000
-        img_url = f"https://image.pollinations.ai/prompt/{encoded_prompt}?width=1280&height=1280&nologo=true&enhance=true&seed={seed}"
-
-        return f"""Вот ваше сгенерированное изображение по запросу: *«{clean_prompt}»*
-
-<div style="margin-top:14px;">
-    <img src="{img_url}" alt="AI Art" style="max-width:100%; border-radius:16px; display:block; margin-bottom:12px; box-shadow: 0 14px 45px rgba(244, 63, 94, 0.25); border: 1px solid rgba(255,255,255,0.12);" />
-    <a href="{img_url}" target="_blank" download="rubinov_ai.jpg" style="display:inline-flex; align-items: center; gap: 8px; background: linear-gradient(135deg, #f43f5e, #8b5cf6); color:#fff; padding:10px 20px; border-radius:12px; font-size:12.5px; text-decoration:none; font-weight:700;">📥 Открыть и скачать в HD</a>
-</div>"""
+        return generate_image_response(prompt)
 
     api_keys = get_api_keys()
     if not api_keys:
@@ -350,7 +338,7 @@ def generate_ai_response(
         for item in history[-6:]:
             role = "user" if item.get("role") == "user" else "model"
             txt = (item.get("text") or "").strip()
-            if txt and not txt.startswith("Вот ваше сгенерированное изображение") and not txt.startswith("**Подсказка:**"):
+            if txt and not txt.startswith("Сгенерировано по запросу:") and not txt.startswith("**Подсказка:**"):
                 contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
 
     current_parts = []
@@ -368,25 +356,31 @@ def generate_ai_response(
         for api_key in api_keys[:2]:
             try:
                 client = genai.Client(api_key=api_key)
-                try:
-                    resp = client.models.generate_content(
-                        model=m_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_instruction,
-                            tools=[search_tool] if not file_bytes else None,
-                            temperature=0.7,
-                        ),
-                    )
-                except Exception:
-                    resp = client.models.generate_content(
-                        model=m_name,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            system_instruction=system_instruction,
-                            temperature=0.7,
-                        ),
-                    )
+                if not file_bytes:
+                    try:
+                        resp = client.models.generate_content(
+                            model=m_name,
+                            contents=contents,
+                            config=types.GenerateContentConfig(
+                                system_instruction=system_instruction,
+                                tools=[search_tool],
+                                temperature=0.65,
+                            ),
+                        )
+                        out_text = _extract_text(resp)
+                        if out_text:
+                            return out_text
+                    except Exception:
+                        pass
+
+                resp = client.models.generate_content(
+                    model=m_name,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        temperature=0.65,
+                    ),
+                )
                 out_text = _extract_text(resp)
                 if out_text:
                     return out_text
@@ -430,9 +424,7 @@ def index(request: Request):
         </div>
         """
 
-    rendered_html = HTML_TEMPLATE.replace("USER_AUTH_BLOCK", auth_block).replace(
-        "PAYMENT_LINK_PLACEHOLDER", PAYMENT_URL
-    )
+    rendered_html = HTML_TEMPLATE.replace("USER_AUTH_BLOCK", auth_block)
     return HTMLResponse(content=rendered_html)
 
 
@@ -605,32 +597,6 @@ def delete_user_chat(chat_id: str, request: Request):
     return {"success": True}
 
 
-@app.post("/api/vip/request")
-async def request_vip(request: Request):
-    user_email = request.session.get("user_email")
-    if not user_email:
-        raise HTTPException(status_code=401, detail="Войдите через Google для оформления тарифа.")
-
-    body = await request.json()
-    plan = (body.get("plan") or "vip_month").strip()
-    comment = (body.get("comment") or "").strip()[:300]
-
-    with get_db() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                "SELECT id FROM vip_requests WHERE user_email = %s AND status = 'pending'",
-                (user_email.lower(),),
-            )
-            if cursor.fetchone():
-                raise HTTPException(status_code=400, detail="У вас уже есть заявка на проверке.")
-
-            cursor.execute(
-                "INSERT INTO vip_requests (user_email, plan, comment, status) VALUES (%s, %s, %s, 'pending')",
-                (user_email.lower(), plan, comment),
-            )
-    return {"success": True}
-
-
 @app.get("/api/admin/users")
 def admin_get_users(request: Request):
     if get_user_status(request.session.get("user_email")) != "admin":
@@ -688,67 +654,6 @@ async def admin_update_status(request: Request):
     return {"success": True}
 
 
-@app.get("/api/admin/vip-requests")
-def admin_get_vip_requests(request: Request):
-    if get_user_status(request.session.get("user_email")) != "admin":
-        raise HTTPException(status_code=403, detail="Доступ запрещён")
-
-    with get_db() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute(
-                "SELECT id, user_email, plan, comment, status, created_at FROM vip_requests ORDER BY created_at DESC"
-            )
-            rows = cursor.fetchall()
-    return {
-        "requests": [
-            {
-                "id": r[0],
-                "user_email": r[1],
-                "plan": r[2] or "vip_month",
-                "comment": r[3] or "",
-                "status": r[4],
-                "created_at": str(r[5]),
-            }
-            for r in rows
-        ]
-    }
-
-
-@app.post("/api/admin/vip-requests/decide")
-async def admin_decide_vip_request(request: Request):
-    if get_user_status(request.session.get("user_email")) != "admin":
-        raise HTTPException(status_code=403, detail="Доступ запрещён")
-
-    body = await request.json()
-    req_id = body.get("request_id")
-    action = body.get("action")
-
-    if action not in ["approve", "reject"]:
-        raise HTTPException(status_code=400, detail="Неверное действие.")
-
-    with get_db() as conn:
-        with conn.cursor() as cursor:
-            cursor.execute("SELECT user_email, plan FROM vip_requests WHERE id = %s", (req_id,))
-            row = cursor.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Заявка не найдена.")
-
-            target_email, plan = row[0], row[1]
-            new_req_status = "approved" if action == "approve" else "rejected"
-            cursor.execute("UPDATE vip_requests SET status = %s WHERE id = %s", (new_req_status, req_id))
-
-            if action == "approve":
-                if plan == "pack_200":
-                    cursor.execute(
-                        "UPDATE users SET bonus_requests = COALESCE(bonus_requests, 0) + 200 WHERE email = %s",
-                        (target_email,),
-                    )
-                else:
-                    cursor.execute("UPDATE users SET status = 'vip' WHERE email = %s", (target_email,))
-
-    return {"success": True}
-
-
 @app.post("/api/tickets/create")
 async def create_ticket(request: Request):
     user_email = request.session.get("user_email")
@@ -802,31 +707,6 @@ def admin_get_tickets(request: Request):
             for r in rows
         ]
     }
-
-
-@app.post("/api/admin/tickets/reply")
-async def admin_reply_ticket(request: Request):
-    user_email = request.session.get("user_email")
-    if get_user_status(user_email) != "admin":
-        raise HTTPException(status_code=403, detail="Доступ запрещён")
-    body = await request.json()
-    ticket_id = body.get("ticket_id")
-    reply = (body.get("reply") or "").strip()
-    close_ticket = body.get("close", False)
-
-    with get_db() as conn:
-        with conn.cursor() as cursor:
-            if reply:
-                cursor.execute(
-                    "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'admin', %s)",
-                    (ticket_id, user_email.lower(), reply),
-                )
-            new_status = "closed" if close_ticket else "replied"
-            cursor.execute(
-                "UPDATE tickets SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
-                (new_status, ticket_id),
-            )
-    return {"success": True}
 
 
 @app.post("/api/chat")
@@ -897,7 +777,7 @@ async def chat_endpoint(
                     else:
                         raise HTTPException(
                             status_code=403,
-                            detail="Суточный лимит (50 запросов) исчерпан. Подключите VIP или пакет запросов.",
+                            detail="Суточный лимит (50 запросов) исчерпан.",
                         )
 
         file_bytes = await file.read() if file else None
@@ -969,7 +849,7 @@ HTML_TEMPLATE = """
             --accent-text: #fda4af;
             --text-main: #f8fafc;
             --text-muted: #94a3b8;
-            --user-msg-bg: linear-gradient(135deg, rgba(244, 63, 94, 0.2) 0%, rgba(139, 92, 246, 0.2) 100%);
+            --user-msg-bg: linear-gradient(135deg, rgba(244, 63, 94, 0.18) 0%, rgba(139, 92, 246, 0.18) 100%);
             --bot-msg-bg: rgba(11, 15, 25, 0.92);
         }
 
@@ -979,7 +859,7 @@ HTML_TEMPLATE = """
 
         body::before {
             content: ''; position: fixed; top: -15vh; left: 10vw; width: 45vw; height: 45vh;
-            background: radial-gradient(circle, rgba(244, 63, 94, 0.1) 0%, transparent 72%);
+            background: radial-gradient(circle, rgba(244, 63, 94, 0.09) 0%, transparent 72%);
             z-index: 0; pointer-events: none; filter: blur(95px);
         }
 
@@ -1016,7 +896,7 @@ HTML_TEMPLATE = """
             background: var(--accent-gradient); color: #ffffff; border: none; padding: 11px 14px;
             border-radius: 12px; font-size: 12.5px; font-weight: 700; cursor: pointer;
             display: flex; align-items: center; justify-content: center; gap: 7px; margin-bottom: 10px;
-            transition: transform 0.2s, filter 0.2s; box-shadow: 0 4px 20px var(--accent-soft);
+            transition: transform 0.2s, filter 0.2s;
         }
         .btn-new-chat:hover { transform: translateY(-1px); filter: brightness(1.08); }
 
@@ -1044,7 +924,7 @@ HTML_TEMPLATE = """
         .sidebar-footer { font-size: 11px; color: var(--text-muted); display: flex; flex-direction: column; gap: 7px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-color); }
         .user-profile-card { background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 11px; padding: 9px 10px; }
         .footer-info { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 0 2px; }
-        .status-dot { width: 6px; height: 6px; background: #10b981; border-radius: 50%; box-shadow: 0 0 8px rgba(16, 185, 129, 0.85); }
+        .status-dot { width: 6px; height: 6px; background: #10b981; border-radius: 50%; }
 
         .btn-google-login {
             background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.14);
@@ -1066,8 +946,6 @@ HTML_TEMPLATE = """
         .badge-admin { background: rgba(234, 179, 8, 0.22); color: #fde047; border: 1px solid rgba(234,179,8,0.4); }
         .badge-banned { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; }
         .badge-open, .badge-pending { background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
-        .badge-approved { background: rgba(16, 185, 129, 0.2); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4); }
-        .badge-rejected { background: rgba(148, 163, 184, 0.2); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.35); }
         .badge-closed, .badge-replied { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
 
         #admin-modal, #user-support-modal, #vip-modal, #toast-container {
@@ -1077,24 +955,23 @@ HTML_TEMPLATE = """
         }
         #toast-container { z-index: 9999; pointer-events: none; justify-content: flex-end; align-items: flex-end; padding: 20px; background: transparent; backdrop-filter: none; }
         .toast {
-            background: #0f1420; border: 1px solid var(--border-color); color: #fff; padding: 12px 18px;
-            border-radius: 13px; font-size: 13px; box-shadow: 0 12px 35px rgba(0,0,0,0.6); pointer-events: auto;
-            animation: slideUp 0.25s ease;
+            background: #0f1420; border: 1px solid var(--border-color); color: #fff; padding: 11px 16px;
+            border-radius: 12px; font-size: 12.5px; box-shadow: 0 12px 35px rgba(0,0,0,0.6); pointer-events: auto;
         }
-        @keyframes slideUp { from { transform: translateY(16px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
-
         #admin-modal.active, #user-support-modal.active, #vip-modal.active, #toast-container.active { display: flex; }
 
         .admin-box {
-            background: #070a12; border: 1px solid var(--border-color); border-radius: 22px;
-            width: 100%; max-width: 880px; height: 85dvh; display: flex; flex-direction: column; overflow: hidden;
-            box-shadow: 0 25px 65px rgba(0,0,0,0.92);
+            background: #070a12; border: 1px solid var(--border-color); border-radius: 20px;
+            width: 100%; max-width: 880px; height: 82dvh; display: flex; flex-direction: column; overflow: hidden;
         }
-        .vip-modal-box {
-            background: linear-gradient(180deg, #0d1220 0%, #05070d 100%);
-            border: 1px solid var(--border-color); border-radius: 24px;
-            width: 100%; max-width: 650px; padding: 26px; box-shadow: 0 25px 65px rgba(0,0,0,0.75);
-            max-height: 92dvh; overflow-y: auto;
+        .soon-modal-box {
+            background: #090d16; border: 1px solid var(--border-color); border-radius: 20px;
+            width: 100%; max-width: 420px; padding: 26px; text-align: center;
+        }
+        .soon-pill {
+            display: inline-block; background: rgba(139, 92, 246, 0.16); color: #ddd6fe;
+            border: 1px solid rgba(139, 92, 246, 0.35); padding: 4px 12px; border-radius: 999px;
+            font-size: 11px; font-weight: 700; margin-bottom: 12px;
         }
         .admin-header {
             padding: 15px 20px; border-bottom: 1px solid var(--border-color);
@@ -1131,19 +1008,6 @@ HTML_TEMPLATE = """
         .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); }
         .ticket-msg { font-size: 12.5px; color: #f1f5f9; line-height: 1.45; background: rgba(0,0,0,0.28); padding: 8px 10px; border-radius: 8px; }
 
-        .pricing-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 16px 0; }
-        .plan-card {
-            background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color);
-            border-radius: 14px; padding: 14px; cursor: pointer; transition: all 0.2s;
-            display: flex; flex-direction: column; justify-content: space-between; gap: 8px;
-        }
-        .plan-card.selected {
-            background: var(--accent-soft); border-color: var(--accent-primary);
-            box-shadow: 0 8px 25px rgba(244, 63, 94, 0.18);
-        }
-        .plan-price { font-size: 18px; font-weight: 800; color: #fff; }
-        .plan-desc { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
-
         #main { flex: 1; display: flex; flex-direction: column; background: transparent; position: relative; height: 100dvh; overflow: hidden; z-index: 1; min-width: 0; }
 
         #chat-header {
@@ -1168,33 +1032,29 @@ HTML_TEMPLATE = """
 
         #chat-container {
             flex: 1; overflow-y: auto; padding: 20px 20px 150px 20px;
-            display: flex; flex-direction: column; gap: 18px; max-width: 960px; width: 100%; margin: 0 auto; z-index: 2;
+            display: flex; flex-direction: column; gap: 16px; max-width: 920px; width: 100%; margin: 0 auto; z-index: 2;
         }
 
-        .welcome-dashboard { display: flex; flex-direction: column; gap: 16px; width: 100%; margin: auto 0; padding: 10px 0; }
+        .welcome-dashboard { display: flex; flex-direction: column; gap: 14px; width: 100%; margin: auto 0; padding: 10px 0; }
         .hero-banner {
-            background: linear-gradient(135deg, rgba(244, 63, 94, 0.1) 0%, rgba(16, 19, 31, 0.92) 65%, rgba(8, 10, 17, 0.96) 100%);
-            border: 1px solid var(--border-color); border-radius: 22px; padding: 24px 26px;
-            display: flex; align-items: center; justify-content: space-between; gap: 20px;
-            box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+            background: linear-gradient(135deg, rgba(244, 63, 94, 0.09) 0%, rgba(16, 19, 31, 0.92) 70%);
+            border: 1px solid var(--border-color); border-radius: 20px; padding: 22px 24px;
         }
-        .hero-text { max-width: 620px; }
         .hero-badge {
             display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.06);
-            border: 1px solid var(--border-color); color: #e2e8f0; font-size: 11px; font-weight: 700;
+            border: 1px solid var(--border-color); color: #e2e8f0; font-size: 10.5px; font-weight: 700;
             padding: 4px 10px; border-radius: 20px; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.5px;
         }
-        .hero-banner h1 { font-size: 24px; font-weight: 800; color: #ffffff; line-height: 1.22; margin-bottom: 8px; }
-        .hero-banner p { font-size: 13.5px; color: #cbd5e1; line-height: 1.55; }
-        .hero-ruby-art { width: 78px; height: 78px; flex-shrink: 0; filter: drop-shadow(0 0 20px rgba(244, 63, 94, 0.25)); }
+        .hero-banner h1 { font-size: 22px; font-weight: 800; color: #ffffff; line-height: 1.25; margin-bottom: 6px; }
+        .hero-banner p { font-size: 13px; color: #cbd5e1; line-height: 1.5; }
 
         .quick-prompts-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
         .quick-prompt-card {
             background: rgba(255, 255, 255, 0.025); border: 1px solid var(--border-color);
-            border-radius: 14px; padding: 14px; text-align: left; cursor: pointer; transition: all 0.2s;
-            color: #e2e8f0; display: flex; flex-direction: column; gap: 4px;
+            border-radius: 14px; padding: 13px 14px; text-align: left; cursor: pointer; transition: all 0.2s;
+            color: #e2e8f0; display: flex; flex-direction: column; gap: 3px;
         }
-        .quick-prompt-card:hover { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.2); transform: translateY(-1px); }
+        .quick-prompt-card:hover { background: rgba(255, 255, 255, 0.06); border-color: rgba(255, 255, 255, 0.2); }
         .quick-prompt-card strong { font-size: 12.5px; color: #fff; }
         .quick-prompt-card span { font-size: 11px; color: var(--text-muted); }
 
@@ -1204,60 +1064,47 @@ HTML_TEMPLATE = """
 
         .msg-user {
             background: var(--user-msg-bg); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.14);
-            border-radius: 18px 18px 4px 18px; padding: 12px 16px; font-size: 13.5px; line-height: 1.55; max-width: 82%; word-break: break-word;
+            border-radius: 16px 16px 4px 16px; padding: 11px 15px; font-size: 13.5px; line-height: 1.5; max-width: 82%; word-break: break-word;
         }
         .msg-bot {
             background: var(--bot-msg-bg); border: 1px solid var(--border-color); color: #e2e8f0;
-            border-radius: 18px 18px 18px 4px; padding: 18px 22px; font-size: 13.5px; line-height: 1.68; max-width: 92%; word-break: break-word;
-            box-shadow: 0 8px 30px rgba(0,0,0,0.3);
+            border-radius: 16px 16px 16px 4px; padding: 15px 18px; font-size: 13.5px; line-height: 1.62; max-width: 92%; word-break: break-word;
         }
         .msg-info-notice {
-            background: rgba(15, 23, 42, 0.9); border: 1px solid rgba(148, 163, 184, 0.28);
-            color: #e2e8f0; border-radius: 14px; padding: 13px 16px; font-size: 13px; line-height: 1.55;
+            background: rgba(15, 23, 42, 0.9); border: 1px solid rgba(148, 163, 184, 0.25);
+            color: #e2e8f0; border-radius: 13px; padding: 12px 15px; font-size: 12.5px; line-height: 1.5;
         }
-        .msg-bot p { margin-bottom: 10px; }
+        .msg-bot p { margin-bottom: 8px; }
         .msg-bot p:last-child { margin-bottom: 0; }
-        .msg-bot ul, .msg-bot ol { margin: 8px 0 10px 20px; }
+        .msg-bot ul, .msg-bot ol { margin: 6px 0 10px 18px; }
+        .msg-bot li { margin-bottom: 4px; }
         .msg-bot code { background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #e2e8f0; }
-        .msg-bot pre { background: #040509; padding: 14px; border-radius: 12px; overflow-x: auto; margin: 12px 0; border: 1px solid rgba(255,255,255,0.1); position: relative; }
+        .msg-bot pre { background: #040509; padding: 13px; border-radius: 12px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.1); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #e2e8f0; }
 
-        /* Цветные выделения внутри ответов нейросети */
-        .hl-green {
-            background: rgba(16, 185, 129, 0.16); color: #6ee7b7;
-            border: 1px solid rgba(16, 185, 129, 0.35); padding: 1px 7px; border-radius: 6px; font-weight: 600;
-        }
-        .hl-blue {
-            background: rgba(59, 130, 246, 0.16); color: #93c5fd;
-            border: 1px solid rgba(59, 130, 246, 0.35); padding: 1px 7px; border-radius: 6px; font-weight: 600;
-        }
-        .hl-purple {
-            background: rgba(168, 85, 247, 0.18); color: #e9d5ff;
-            border: 1px solid rgba(168, 85, 247, 0.38); padding: 1px 7px; border-radius: 6px; font-weight: 600;
-        }
-        .hl-gold {
-            background: rgba(245, 158, 11, 0.16); color: #fde68a;
-            border: 1px solid rgba(245, 158, 11, 0.36); padding: 1px 7px; border-radius: 6px; font-weight: 600;
-        }
+        /* Мягкие цветовые акценты */
+        .hl-green { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
+        .hl-blue { background: rgba(59, 130, 246, 0.14); color: #93c5fd; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
+        .hl-purple { background: rgba(168, 85, 247, 0.15); color: #e9d5ff; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
+        .hl-gold { background: rgba(245, 158, 11, 0.14); color: #fde68a; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
 
-        /* Таблицы с данными внутри ответов нейросети */
+        /* Минималистичная таблица */
+        .table-wrap { width: 100%; overflow-x: auto; margin: 10px 0; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.1); }
         .msg-bot table {
-            width: 100%; border-collapse: collapse; margin: 12px 0; font-size: 12.5px;
-            background: rgba(6, 9, 16, 0.88); border-radius: 12px; overflow: hidden;
-            border: 1px solid rgba(255, 255, 255, 0.12); display: block; overflow-x: auto;
+            width: 100%; border-collapse: collapse; font-size: 12.5px;
+            background: rgba(8, 11, 20, 0.75);
         }
         .msg-bot th {
-            background: rgba(244, 63, 94, 0.16); color: #fff; font-weight: 700;
-            text-align: left; padding: 10px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(255, 255, 255, 0.05); color: #f8fafc; font-weight: 700;
+            text-align: left; padding: 9px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.12);
         }
         .msg-bot td {
-            padding: 9px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+            padding: 8px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.06);
             color: #e2e8f0; vertical-align: top;
         }
         .msg-bot tr:last-child td { border-bottom: none; }
-        .msg-bot tr:hover td { background: rgba(255, 255, 255, 0.03); }
 
-        .chat-image-thumb { max-width: 100%; max-height: 280px; border-radius: 12px; display: block; margin-bottom: 8px; border: 1px solid rgba(255,255,255,0.15); object-fit: cover; }
+        .chat-image-thumb { max-width: 100%; max-height: 260px; border-radius: 12px; display: block; margin-bottom: 8px; border: 1px solid rgba(255,255,255,0.14); object-fit: cover; }
         .copy-code-btn {
             position: absolute; top: 8px; right: 8px; background: rgba(255,255,255,0.08);
             border: 1px solid rgba(255,255,255,0.14); color: #cbd5e1; font-size: 10.5px; font-weight: 600;
@@ -1267,10 +1114,10 @@ HTML_TEMPLATE = """
         .file-preview-tag { display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.08); padding: 4px 9px; border-radius: 8px; font-size: 11px; margin-bottom: 6px; color: #e2e8f0; }
 
         .loader-box {
-            display: flex; align-items: center; gap: 12px; background: var(--bot-msg-bg);
-            border: 1px solid var(--border-color); border-radius: 18px 18px 18px 4px; padding: 13px 18px; font-size: 13px; color: var(--text-muted);
+            display: flex; align-items: center; gap: 10px; background: var(--bot-msg-bg);
+            border: 1px solid var(--border-color); border-radius: 16px 16px 16px 4px; padding: 12px 16px; font-size: 12.5px; color: var(--text-muted);
         }
-        .spinner { width: 15px; height: 15px; border: 2px solid rgba(255,255,255,0.15); border-top-color: #f43f5e; border-radius: 50%; animation: spin 0.75s linear infinite; }
+        .spinner { width: 14px; height: 14px; border: 2px solid rgba(255,255,255,0.15); border-top-color: #f43f5e; border-radius: 50%; animation: spin 0.75s linear infinite; }
         @keyframes spin { to { transform: rotate(360deg); } }
 
         #input-wrapper {
@@ -1279,7 +1126,7 @@ HTML_TEMPLATE = """
             background: linear-gradient(180deg, rgba(3, 4, 8, 0) 0%, var(--bg-main) 88%);
             z-index: 20;
         }
-        .input-area-max { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
+        .input-area-max { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
 
         .bottom-controls-bar {
             display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1307,7 +1154,7 @@ HTML_TEMPLATE = """
         #input-container {
             background: rgba(10, 13, 22, 0.96); backdrop-filter: blur(26px);
             border: 1px solid var(--border-color); border-radius: 17px;
-            padding: 7px 10px; display: flex; flex-direction: column; gap: 6px; box-shadow: 0 12px 35px rgba(0, 0, 0, 0.7);
+            padding: 7px 10px; display: flex; flex-direction: column; gap: 6px;
         }
         #input-container:focus-within { border-color: rgba(244, 63, 94, 0.45); }
         #file-info-bar { display: none; align-items: center; justify-content: space-between; background: rgba(255, 255, 255, 0.06); padding: 5px 10px; border-radius: 8px; font-size: 11px; color: #e2e8f0; }
@@ -1334,23 +1181,20 @@ HTML_TEMPLATE = """
             #sidebar { position: fixed; top: 0; left: 0; margin-left: 0 !important; transform: translateX(-100%); }
             #sidebar.mobile-open { transform: translateX(0); }
             #chat-container { padding: 16px 16px 160px 16px; }
-            .hero-banner h1 { font-size: 21px; }
         }
 
         @media (max-width: 640px) {
             #chat-header { padding: 8px 12px; }
             #chat-header h3 { font-size: 13px; max-width: 140px; }
             .model-pill { font-size: 10px; padding: 4px 8px; }
-            #chat-container { padding: 12px 12px 170px 12px; gap: 14px; }
+            #chat-container { padding: 12px 12px 170px 12px; gap: 12px; }
             #input-wrapper { padding: 8px 12px 12px 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
-            .hero-ruby-art { display: none; }
             .hero-banner { padding: 16px; border-radius: 16px; }
             .hero-banner h1 { font-size: 18px; }
             .quick-prompts-grid { grid-template-columns: 1fr; }
-            .pricing-grid { grid-template-columns: 1fr; }
             .btn-action { min-width: 78px; padding: 9px 12px; font-size: 12px; }
             .msg-user { max-width: 92%; font-size: 13px; }
-            .msg-bot { max-width: 100%; padding: 14px 15px; font-size: 13px; }
+            .msg-bot { max-width: 100%; padding: 13px 14px; font-size: 13px; }
         }
     </style>
 </head>
@@ -1358,52 +1202,15 @@ HTML_TEMPLATE = """
     <div id="sidebar-overlay" onclick="toggleSidebar()"></div>
     <div id="toast-container"><div class="toast" id="toast-msg">Готово</div></div>
 
+    <!-- Модалка оплаты: временно «Скоро» -->
     <div id="vip-modal" onclick="if(event.target.id==='vip-modal') toggleVipModal(false)">
-        <div class="vip-modal-box" onclick="event.stopPropagation()">
-            <div style="display:flex; justify-content:space-between; align-items:center;">
-                <h3 style="font-size:18px; font-weight:800; color:#fff;">💎 Тарифы и VIP-доступ Rubinov AI</h3>
-                <button type="button" class="admin-close" onclick="toggleVipModal(false)">×</button>
-            </div>
-            <p style="font-size:12.5px; color:#94a3b8; margin-top:4px;">Выберите подходящий пакет для безлимитной работы, анализа фото и приоритетной скорости.</p>
-
-            <div class="pricing-grid">
-                <div class="plan-card selected" data-plan="vip_month" onclick="selectPlan('vip_month', this)">
-                    <div>
-                        <div style="font-size:11px; font-weight:700; color:#fda4af; text-transform:uppercase;">Популярный</div>
-                        <strong style="font-size:14px; color:#fff;">VIP на 30 дней</strong>
-                    </div>
-                    <div class="plan-price">299 ₽</div>
-                    <div class="plan-desc">Безлимит запросов, загрузка фото и скриншотов, приоритет.</div>
-                </div>
-
-                <div class="plan-card" data-plan="vip_forever" onclick="selectPlan('vip_forever', this)">
-                    <div>
-                        <div style="font-size:11px; font-weight:700; color:#c084fc; text-transform:uppercase;">Максимум</div>
-                        <strong style="font-size:14px; color:#fff;">VIP Навсегда</strong>
-                    </div>
-                    <div class="plan-price">990 ₽</div>
-                    <div class="plan-desc">Пожизненный VIP-статус без ежемесячных платежей.</div>
-                </div>
-
-                <div class="plan-card" data-plan="pack_200" onclick="selectPlan('pack_200', this)">
-                    <div>
-                        <div style="font-size:11px; font-weight:700; color:#93c5fd; text-transform:uppercase;">Пакет</div>
-                        <strong style="font-size:14px; color:#fff;">+200 запросов</strong>
-                    </div>
-                    <div class="plan-price">149 ₽</div>
-                    <div class="plan-desc">Несгораемый пакет запросов поверх суточного лимита.</div>
-                </div>
-            </div>
-
-            <div style="margin-bottom:12px;">
-                <label style="font-size:11.5px; color:#94a3b8; display:block; margin-bottom:5px;">Комментарий к оплате (необязательно):</label>
-                <input type="text" id="vip-payment-comment" placeholder="Например: оплатил картой, последние 4 цифры 4219" style="width:100%; background:rgba(0,0,0,0.35); border:1px solid var(--border-color); color:#fff; padding:9px 12px; border-radius:10px; font-size:12.5px; outline:none;" />
-            </div>
-
-            <div style="display:flex; gap:8px; flex-wrap:wrap;">
-                <a id="direct-pay-link" href="PAYMENT_LINK_PLACEHOLDER" target="_blank" style="display:none; flex:1; text-align:center; background:rgba(255,255,255,0.08); border:1px solid var(--border-color); color:#fff; padding:12px; border-radius:12px; font-size:13px; font-weight:700; text-decoration:none;">💳 Перейти к оплате</a>
-                <button type="button" class="btn-action" style="flex:1; padding:12px; font-size:13px;" onclick="submitVipRequest()">Подтвердить оплату / Запросить доступ</button>
-            </div>
+        <div class="soon-modal-box" onclick="event.stopPropagation()">
+            <span class="soon-pill">Скоро</span>
+            <h3 style="font-size:18px; font-weight:800; color:#fff; margin-bottom:8px;">Тарифы и оплата</h3>
+            <p style="font-size:13px; color:#94a3b8; line-height:1.55; margin-bottom:18px;">
+                Раздел оплаты и тарифов в разработке и появится скоро.
+            </p>
+            <button type="button" class="btn-action" style="width:100%;" onclick="toggleVipModal(false)">Понятно</button>
         </div>
     </div>
 
@@ -1416,8 +1223,8 @@ HTML_TEMPLATE = """
             <div class="admin-content">
                 <form onsubmit="submitUserTicket(event)" style="margin-bottom: 14px;">
                     <label style="font-size: 12px; color: var(--text-muted); display: block; margin-bottom: 6px;">Опишите ваш вопрос:</label>
-                    <textarea id="user-ticket-input" style="width: 100%; background: rgba(0,0,0,0.35); border: 1px solid var(--border-color); color: #fff; padding: 10px; border-radius: 10px; font-size: 12.5px; outline: none; resize: vertical; min-height: 75px;" placeholder="Здравствуйте! У меня вопрос по..."></textarea>
-                    <button type="submit" class="btn-action" style="margin-top: 8px; width: 100%;">Отправить тикет</button>
+                    <textarea id="user-ticket-input" style="width: 100%; background: rgba(0,0,0,0.35); border: 1px solid var(--border-color); color: #fff; padding: 10px; border-radius: 10px; font-size: 12.5px; outline: none; resize: vertical; min-height: 75px;" placeholder="Напишите сообщение..."></textarea>
+                    <button type="submit" class="btn-action" style="margin-top: 8px; width: 100%;">Отправить</button>
                 </form>
                 <hr style="border: none; border-top: 1px solid var(--border-color); margin: 14px 0;">
                 <h4 style="font-size: 12.5px; color: #fff; margin-bottom: 8px;">Ваши обращения:</h4>
@@ -1435,7 +1242,6 @@ HTML_TEMPLATE = """
 
             <div class="admin-nav-tabs">
                 <button type="button" class="tab-btn active" id="tab-users-btn" onclick="switchAdminTab('users')">👥 Пользователи</button>
-                <button type="button" class="tab-btn" id="tab-vip-btn" onclick="switchAdminTab('vip')">💎 Оплаты и VIP</button>
                 <button type="button" class="tab-btn" id="tab-tickets-btn" onclick="switchAdminTab('tickets')">💬 Тикеты</button>
             </div>
 
@@ -1459,10 +1265,6 @@ HTML_TEMPLATE = """
                         <tbody id="admin-users-list"></tbody>
                     </table>
                 </div>
-            </div>
-
-            <div id="admin-tab-vip" style="display: none; flex-direction: column; flex: 1; overflow: hidden;">
-                <div class="admin-content" id="admin-vip-requests-list"></div>
             </div>
 
             <div id="admin-tab-tickets" style="display: none; flex-direction: column; flex: 1; overflow: hidden;">
@@ -1495,7 +1297,7 @@ HTML_TEMPLATE = """
         </button>
 
         <div class="sidebar-quick-actions">
-            <button type="button" class="btn-side-action btn-side-vip" onclick="toggleVipModal(true)">💎 VIP-Тариф</button>
+            <button type="button" class="btn-side-action btn-side-vip" onclick="toggleVipModal(true)">Скоро • Тарифы</button>
             <button type="button" class="btn-side-action" onclick="toggleUserSupportModal(true)">🆘 Поддержка</button>
         </div>
 
@@ -1506,7 +1308,7 @@ HTML_TEMPLATE = """
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v3.3</span>
+                <span style="font-size:10px; opacity:0.65;">v3.4</span>
             </div>
         </div>
     </div>
@@ -1550,13 +1352,13 @@ HTML_TEMPLATE = """
                     </div>
                     <div class="input-row">
                         <input type="file" id="file-input" accept="image/*" style="display: none;" onchange="handleFileSelect(event)" />
-                        <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото (VIP)">
+                        <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
                         </button>
                         <button type="button" class="mini-btn" onclick="triggerImageGenerationPrompt()" title="Сгенерировать изображение">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
                         </button>
-                        <input type="text" id="prompt-input" placeholder="Спросите погоду, новости, код или любую задачу..." onkeydown="handleKeyPress(event)" />
+                        <input type="text" id="prompt-input" placeholder="Напишите вопрос или задачу..." onkeydown="handleKeyPress(event)" />
                         <button type="button" class="btn-action" id="action-btn" onclick="handleActionButton()">Отправить</button>
                     </div>
                 </div>
@@ -1565,15 +1367,14 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v33') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v33') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v33') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v34') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v34') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v34') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
         let isGenerating = false;
         let currentPersona = 'default';
-        let selectedPlan = 'vip_month';
         let allUsersCache = [];
         let currentFilter = 'all';
         let myCurrentStatus = 'guest';
@@ -1581,32 +1382,20 @@ HTML_TEMPLATE = """
         let statusDataCache = { requests_used: 0, daily_limit: 50, bonus_requests: 0 };
 
         const SUPER_ADMIN_EMAIL = "8914rpwtutw@gmail.com".toLowerCase();
-        const DIRECT_PAY_URL = "PAYMENT_LINK_PLACEHOLDER";
-
-        if (DIRECT_PAY_URL && DIRECT_PAY_URL.startsWith("http")) {
-            document.getElementById('direct-pay-link').style.display = 'inline-block';
-        }
 
         function showToast(text) {
             const container = document.getElementById('toast-container');
             document.getElementById('toast-msg').textContent = text;
             container.classList.add('active');
-            setTimeout(() => container.classList.remove('active'), 2500);
+            setTimeout(() => container.classList.remove('active'), 2200);
         }
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v33', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v34', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
-            showToast(`Выбрана модель Gemini ${selectedModelVersion}`);
-        }
-
-        function selectPlan(planId, el) {
-            selectedPlan = planId;
-            document.querySelectorAll('.plan-card').forEach(c => c.classList.remove('selected'));
-            if (el) el.classList.add('selected');
         }
 
         function updateLimitLabel() {
@@ -1636,6 +1425,16 @@ HTML_TEMPLATE = """
                 .replace(/\[blue:([\s\S]*?)\]/gi, '<span class="hl-blue">$1</span>')
                 .replace(/\[purple:([\s\S]*?)\]/gi, '<span class="hl-purple">$1</span>')
                 .replace(/\[gold:([\s\S]*?)\]/gi, '<span class="hl-gold">$1</span>');
+        }
+
+        function wrapTables(container) {
+            container.querySelectorAll('table').forEach(tbl => {
+                if (tbl.parentElement && tbl.parentElement.classList.contains('table-wrap')) return;
+                const wrap = document.createElement('div');
+                wrap.className = 'table-wrap';
+                tbl.parentNode.insertBefore(wrap, tbl);
+                wrap.appendChild(tbl);
+            });
         }
 
         async function syncChatsFromServer() {
@@ -1687,8 +1486,8 @@ HTML_TEMPLATE = """
         }
 
         function saveState() {
-            localStorage.setItem('rubinov_chats_v33', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v33', currentChatId);
+            localStorage.setItem('rubinov_chats_v34', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v34', currentChatId);
             renderChats();
         }
 
@@ -1705,30 +1504,6 @@ HTML_TEMPLATE = """
             document.getElementById('vip-modal').classList.toggle('active', show);
         }
 
-        async function submitVipRequest() {
-            if (!windowCurrentUserEmail) {
-                alert('Пожалуйста, сначала войдите через Google.');
-                return;
-            }
-            const comment = document.getElementById('vip-payment-comment').value.trim();
-            try {
-                const res = await fetch('/api/vip/request', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ plan: selectedPlan, comment })
-                });
-                if (res.ok) {
-                    toggleVipModal(false);
-                    showToast('Заявка отправлена! Администратор скоро активирует доступ.');
-                } else {
-                    const err = await res.json();
-                    alert(err.detail || 'Ошибка отправки.');
-                }
-            } catch (e) {
-                alert('Ошибка соединения.');
-            }
-        }
-
         function toggleAdminModal(show) {
             const modal = document.getElementById('admin-modal');
             if (show) {
@@ -1742,15 +1517,11 @@ HTML_TEMPLATE = """
         function switchAdminTab(tab) {
             document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
             document.getElementById('admin-tab-users').style.display = tab === 'users' ? 'flex' : 'none';
-            document.getElementById('admin-tab-vip').style.display = tab === 'vip' ? 'flex' : 'none';
             document.getElementById('admin-tab-tickets').style.display = tab === 'tickets' ? 'flex' : 'none';
 
             if (tab === 'users') {
                 document.getElementById('tab-users-btn').classList.add('active');
                 loadAdminUsers();
-            } else if (tab === 'vip') {
-                document.getElementById('tab-vip-btn').classList.add('active');
-                loadAdminVipRequests();
             } else {
                 document.getElementById('tab-tickets-btn').classList.add('active');
                 loadAdminTickets();
@@ -1827,48 +1598,6 @@ HTML_TEMPLATE = """
             });
             showToast('Начислено +100 запросов');
             loadAdminUsers();
-        }
-
-        async function loadAdminVipRequests() {
-            const container = document.getElementById('admin-vip-requests-list');
-            container.innerHTML = '<div style="text-align:center; color:var(--text-muted);">Загрузка...</div>';
-            const res = await fetch('/api/admin/vip-requests');
-            const data = await res.json();
-            container.innerHTML = '';
-            if (data.requests.length === 0) {
-                container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:20px;">Нет заявок.</div>';
-                return;
-            }
-            data.requests.forEach(r => {
-                const card = document.createElement('div');
-                card.className = 'ticket-card';
-                card.innerHTML = `
-                    <div class="ticket-header">
-                        <span><b>Заявка #${r.id}</b> | ${escapeHtml(r.user_email)} | Тариф: <b>${escapeHtml(r.plan)}</b></span>
-                        <span class="status-badge badge-${r.status}">${r.status}</span>
-                    </div>
-                    ${r.comment ? `<div class="ticket-msg">${escapeHtml(r.comment)}</div>` : ''}
-                    <div style="display:flex; gap:8px; margin-top:4px;">
-                        ${r.status === 'pending' ? `
-                            <button type="button" class="btn-action" style="padding:6px 14px; font-size:11.5px;" onclick="decideVip(${r.id}, 'approve')">Активировать</button>
-                            <button type="button" class="btn-action cancel-mode" style="padding:6px 14px; font-size:11.5px;" onclick="decideVip(${r.id}, 'reject')">Отклонить</button>
-                        ` : '<span style="font-size:11.5px; color:var(--text-muted);">Обработано</span>'}
-                    </div>
-                `;
-                container.appendChild(card);
-            });
-        }
-
-        async function decideVip(requestId, action) {
-            const res = await fetch('/api/admin/vip-requests/decide', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ request_id: requestId, action })
-            });
-            if (res.ok) {
-                showToast(action === 'approve' ? 'Тариф активирован' : 'Заявка отклонена');
-                loadAdminVipRequests();
-            }
         }
 
         async function loadAdminTickets() {
@@ -2050,28 +1779,22 @@ HTML_TEMPLATE = """
                 welcome.className = 'welcome-dashboard';
                 welcome.innerHTML = `
                     <div class="hero-banner">
-                        <div class="hero-text">
-                            <div class="hero-badge">✦ RUBINOV AI</div>
-                            <h1>Чем я могу помочь вам сегодня?</h1>
-                            <p>Переключайте Gemini 2.5 и Gemini 3.5 внизу экрана, выбирайте «🎯 Фокус и таблицы» для наглядных таблиц и цветных акцентов.</p>
-                        </div>
-                        <svg class="hero-ruby-art" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-                            <path d="M50 6 L90 34 L50 94 L10 34 Z" stroke="url(#brandGrad)" stroke-width="3.5" fill="rgba(244,63,94,0.14)" />
-                            <path d="M10 34 L90 34 M50 6 L30 34 M50 6 L70 34 M50 94 L30 34 M50 94 L70 34" stroke="url(#brandGrad)" stroke-width="2" opacity="0.85" />
-                        </svg>
+                        <div class="hero-badge">✦ RUBINOV AI</div>
+                        <h1>Чем помочь?</h1>
+                        <p>По умолчанию отвечаю кратко и по делу. Если нужно подробнее — просто уточни или попроси разобрать детальнее.</p>
                     </div>
                     <div class="quick-prompts-grid">
-                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Какая сейчас погода в Комсомольске-на-Амуре?')">
-                            <strong>🌤 Погода сегодня</strong>
-                            <span>Актуальный прогноз погоды</span>
+                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Какая погода?')">
+                            <strong>🌤 Какая погода?</strong>
+                            <span>Уточню город и подскажу прогноз</span>
                         </button>
-                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Сравни Python, Go и Rust в таблице с плюсами и минусами')">
-                            <strong>📊 Таблица сравнения</strong>
-                            <span>Наглядный разбор с акцентами</span>
+                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Какой курс валют?')">
+                            <strong>💱 Какой курс валют?</strong>
+                            <span>Уточню валюту и покажу курс</span>
                         </button>
-                        <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Нарисуй: футуристический ночной мегаполис с неоновым рубиновым светом')">
-                            <strong>🎨 Генерация арта</strong>
-                            <span>Создать картинку в высоком разрешении</span>
+                        <button type="button" class="quick-prompt-card" onclick="triggerImageGenerationPrompt()">
+                            <strong>🎨 Нарисовать картинку</strong>
+                            <span>Подставит шаблон для генерации</span>
                         </button>
                     </div>
                 `;
@@ -2101,6 +1824,7 @@ HTML_TEMPLATE = """
                     const bubble = document.createElement('div');
                     bubble.className = msg.isNotice ? 'msg-bot msg-info-notice' : 'msg-bot';
                     bubble.innerHTML = marked.parse(formatColoredTags(msg.text || ''));
+                    wrapTables(bubble);
                     enhanceCodeBlocks(bubble);
                     row.appendChild(bubble);
                 }
