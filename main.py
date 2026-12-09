@@ -8,7 +8,6 @@ from datetime import datetime, timezone
 from typing import Optional, List, Dict
 from contextlib import contextmanager
 
-import psycopg2
 from psycopg2 import pool
 import httpx
 from fastapi import FastAPI, HTTPException, File, Form, UploadFile, Request
@@ -27,7 +26,7 @@ app.add_middleware(
     secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v3"),
     https_only=True,
     same_site="lax",
-    max_age=60 * 60 * 24 * 30,  # 30 дней
+    max_age=60 * 60 * 24 * 30,
 )
 app.add_middleware(
     CORSMiddleware,
@@ -39,7 +38,7 @@ app.add_middleware(
 DATABASE_URL = os.getenv("DATABASE_URL")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
-PAYMENT_URL = os.getenv("PAYMENT_URL", "")  # Ссылка на оплату (ЮMoney / Продамус / Tribute / Lava)
+PAYMENT_URL = os.getenv("PAYMENT_URL", "")
 
 SUPER_ADMIN = "8914rpwtutw@gmail.com".lower()
 INITIAL_ADMINS = [
@@ -50,7 +49,6 @@ INITIAL_ADMINS = [
 FREE_DAILY_LIMIT = 50
 GUEST_DAILY_LIMIT = 10
 
-# --- ПУЛ СОЕДИНЕНИЙ POSTGRESQL ---
 db_pool: Optional[pool.ThreadedConnectionPool] = None
 
 
@@ -177,7 +175,6 @@ def init_db():
 init_pool()
 init_db()
 
-# --- АНТИ-СПАМ RATE LIMITER ---
 rate_limit_cache: Dict[str, List[float]] = {}
 
 
@@ -211,8 +208,7 @@ def get_user_status(email: Optional[str]) -> str:
             return "free"
 
 
-# --- КОНФИГУРАЦИЯ GEMINI С АКТУАЛЬНЫМ ПОИСКОМ ---
-MODELS = ["gemini-2.5-flash", "gemini-2.5-flash-lite"]
+MODELS = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
 current_key_idx = 0
 current_model_idx = 0
 
@@ -297,7 +293,6 @@ def generate_ai_response(
     base_instruction = PERSONA_INSTRUCTIONS.get(persona, PERSONA_INSTRUCTIONS["default"])
     system_instruction = f"{base_instruction}\nТекущая дата и время: {now_str}."
 
-    # Формируем историю + текущий запрос
     contents = []
     if history:
         for item in history[-8:]:
@@ -317,8 +312,6 @@ def generate_ai_response(
     num_models = len(MODELS)
     total_attempts = num_keys * num_models * 2
     last_error = "Неизвестная ошибка генерации"
-
-    # Включаем Google Search Grounding для актуальной погоды, курсов и новостей
     search_tool = types.Tool(google_search=types.GoogleSearch())
 
     for _ in range(total_attempts):
@@ -327,15 +320,23 @@ def generate_ai_response(
 
         try:
             client = genai.Client(api_key=active_key)
-            config = types.GenerateContentConfig(
-                system_instruction=system_instruction,
-                tools=[search_tool] if not file_bytes else None,
-            )
-            response = client.models.generate_content(
-                model=active_model,
-                contents=contents,
-                config=config,
-            )
+            try:
+                response = client.models.generate_content(
+                    model=active_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                        tools=[search_tool] if not file_bytes else None,
+                    ),
+                )
+            except Exception:
+                response = client.models.generate_content(
+                    model=active_model,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_instruction,
+                    ),
+                )
             if response and response.text:
                 return response.text
         except Exception as err:
@@ -348,8 +349,6 @@ def generate_ai_response(
 
     raise HTTPException(status_code=500, detail=f"Сервис временно перегружен: {last_error}")
 
-
-# --- МАРШРУТЫ СТРАНИЦ И АВТОРИЗАЦИИ ---
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
@@ -466,8 +465,6 @@ def logout(request: Request):
     return RedirectResponse(url=str(request.base_url), status_code=303)
 
 
-# --- API СТАТУСА И СИНХРОНИЗАЦИИ ЧАТОВ В БД ---
-
 @app.get("/api/status-check")
 def status_check(request: Request):
     user_email = request.session.get("user_email")
@@ -561,8 +558,6 @@ def delete_user_chat(chat_id: str, request: Request):
     return {"success": True}
 
 
-# --- МОНЕТИЗАЦИЯ И VIP ---
-
 @app.post("/api/vip/request")
 async def request_vip(request: Request):
     user_email = request.session.get("user_email")
@@ -588,8 +583,6 @@ async def request_vip(request: Request):
             )
     return {"success": True}
 
-
-# --- АДМИН-ПАНЕЛЬ ---
 
 @app.get("/api/admin/users")
 def admin_get_users(request: Request):
@@ -709,8 +702,6 @@ async def admin_decide_vip_request(request: Request):
     return {"success": True}
 
 
-# --- ПОДДЕРЖКА (ТИКЕТЫ) ---
-
 @app.post("/api/tickets/create")
 async def create_ticket(request: Request):
     user_email = request.session.get("user_email")
@@ -791,8 +782,6 @@ async def admin_reply_ticket(request: Request):
     return {"success": True}
 
 
-# --- ГЛАВНЫЙ ЭНДПОИНТ ЧАТА (ТОЛЬКО GEMINI + ПОИСК) ---
-
 @app.post("/api/chat")
 async def chat_endpoint(
     request: Request,
@@ -815,7 +804,6 @@ async def chat_endpoint(
         if not prompt.strip() and not file:
             raise HTTPException(status_code=400, detail="Введите текст запроса или прикрепите изображение.")
 
-        # Проверка лимитов и списание запросов
         if not user_email:
             guest_count = int(request.cookies.get("guest_requests", "0"))
             if guest_count >= GUEST_DAILY_LIMIT:
@@ -875,7 +863,6 @@ async def chat_endpoint(
 
         answer = generate_ai_response(prompt, persona, history, file_bytes, mime_type)
 
-        # Сохранение переписки в БД для авторизованных пользователей
         if user_email and chat_id:
             chat_title = (prompt[:32] + "...") if len(prompt) > 32 else (prompt or "Изображение")
             with get_db() as conn:
@@ -910,8 +897,6 @@ async def chat_endpoint(
         traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Внутренняя ошибка сервера: {exc}")
 
-
-# --- HTML / CSS / JS ИНТЕРФЕЙС ---
 
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -1038,7 +1023,6 @@ HTML_TEMPLATE = """
         .badge-rejected { background: rgba(244, 63, 94, 0.22); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.45); }
         .badge-closed, .badge-replied { background: rgba(100, 116, 139, 0.22); color: #cbd5e1; }
 
-        /* МОДАЛЬНЫЕ ОКНА */
         #admin-modal, #user-support-modal, #vip-modal, #toast-container {
             display: none; position: fixed; inset: 0;
             background: rgba(1, 2, 4, 0.85); backdrop-filter: blur(10px); z-index: 100;
@@ -1100,7 +1084,6 @@ HTML_TEMPLATE = """
         .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); }
         .ticket-msg { font-size: 12.5px; color: #f1f5f9; line-height: 1.45; background: rgba(0,0,0,0.28); padding: 8px 10px; border-radius: 8px; }
 
-        /* ТАРИФЫ МОНЕТИЗАЦИИ */
         .pricing-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin: 16px 0; }
         .plan-card {
             background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color);
@@ -1114,7 +1097,6 @@ HTML_TEMPLATE = """
         .plan-price { font-size: 18px; font-weight: 800; color: #fff; }
         .plan-desc { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
 
-        /* ОСНОВНОЙ ЭКРАН */
         #main { flex: 1; display: flex; flex-direction: column; background: transparent; position: relative; height: 100dvh; overflow: hidden; z-index: 1; min-width: 0; }
 
         #chat-header {
@@ -1247,7 +1229,6 @@ HTML_TEMPLATE = """
         .btn-action:hover { filter: brightness(1.08); }
         .btn-action.cancel-mode { background: var(--accent-soft); border: 1px solid var(--accent-border); color: var(--accent-text); }
 
-        /* АДАПТИВ: ПЛАНШЕТЫ (до 1024px) */
         @media (max-width: 1024px) {
             #sidebar { position: fixed; top: 0; left: 0; margin-left: 0 !important; transform: translateX(-100%); }
             #sidebar.mobile-open { transform: translateX(0); }
@@ -1255,7 +1236,6 @@ HTML_TEMPLATE = """
             .hero-banner h1 { font-size: 21px; }
         }
 
-        /* АДАПТИВ: СМАРТФОНЫ (до 640px) */
         @media (max-width: 640px) {
             #chat-header { padding: 8px 12px; }
             #chat-header h3 { font-size: 13px; max-width: 140px; }
@@ -1277,7 +1257,6 @@ HTML_TEMPLATE = """
     <div id="sidebar-overlay" onclick="toggleSidebar()"></div>
     <div id="toast-container"><div class="toast" id="toast-msg">Успешно!</div></div>
 
-    <!-- МОДАЛЬНОЕ ОКНО МОНЕТИЗАЦИИ / VIP -->
     <div id="vip-modal" onclick="if(event.target.id==='vip-modal') toggleVipModal(false)">
         <div class="vip-modal-box" onclick="event.stopPropagation()">
             <div style="display:flex; justify-content:space-between; align-items:center;">
@@ -1327,7 +1306,6 @@ HTML_TEMPLATE = """
         </div>
     </div>
 
-    <!-- ПОДДЕРЖКА -->
     <div id="user-support-modal" onclick="if(event.target.id==='user-support-modal') toggleUserSupportModal(false)">
         <div class="admin-box" style="max-width:540px;" onclick="event.stopPropagation()">
             <div class="admin-header">
@@ -1347,7 +1325,6 @@ HTML_TEMPLATE = """
         </div>
     </div>
 
-    <!-- АДМИН-ПАНЕЛЬ -->
     <div id="admin-modal" onclick="if(event.target.id==='admin-modal') toggleAdminModal(false)">
         <div class="admin-box" onclick="event.stopPropagation()">
             <div class="admin-header">
@@ -1393,7 +1370,6 @@ HTML_TEMPLATE = """
         </div>
     </div>
 
-    <!-- БОКОВАЯ ПАНЕЛЬ -->
     <div id="sidebar">
         <div class="brand">
             <div class="brand-left">
@@ -1428,13 +1404,12 @@ HTML_TEMPLATE = """
         <div class="sidebar-footer">
             USER_AUTH_BLOCK
             <div class="footer-info">
-                <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span>Gemini 2.5 + Search</span></div>
-                <span style="font-size:10px; opacity:0.65;">v3.0 PRO</span>
+                <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span>Gemini 3.5 + Search</span></div>
+                <span style="font-size:10px; opacity:0.65;">v3.1 PRO</span>
             </div>
         </div>
     </div>
 
-    <!-- ОСНОВНАЯ ОБЛАСТЬ -->
     <div id="main">
         <div id="chat-header">
             <div class="header-left">
