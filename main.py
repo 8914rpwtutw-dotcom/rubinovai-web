@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import hashlib
 import secrets
 import urllib.parse
 import traceback
@@ -107,6 +108,19 @@ def init_db():
                 cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_requests INTEGER DEFAULT 0")
 
                 cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS user_devices (
+                        id SERIAL PRIMARY KEY,
+                        user_email TEXT NOT NULL,
+                        device_id TEXT NOT NULL,
+                        fingerprint_hash TEXT DEFAULT '',
+                        last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                        UNIQUE(user_email, device_id)
+                    )
+                """)
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_devices_device ON user_devices(device_id)")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_user_devices_fp ON user_devices(fingerprint_hash)")
+
+                cursor.execute("""
                     CREATE TABLE IF NOT EXISTS chats (
                         id TEXT PRIMARY KEY,
                         user_email TEXT NOT NULL,
@@ -136,10 +150,14 @@ def init_db():
                         user_email TEXT NOT NULL,
                         message TEXT DEFAULT '',
                         status TEXT DEFAULT 'open',
+                        unread_for_admin INTEGER DEFAULT 1,
+                        unread_for_user INTEGER DEFAULT 0,
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
+                cursor.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS unread_for_admin INTEGER DEFAULT 1")
+                cursor.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS unread_for_user INTEGER DEFAULT 0")
 
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS ticket_messages (
@@ -183,12 +201,74 @@ def check_rate_limit(identifier: str, max_per_minute: int = 25):
     rate_limit_cache[identifier] = timestamps
 
 
-def get_user_status(email: Optional[str]) -> str:
-    if not email:
-        return "guest"
-    clean_email = email.lower().strip()
+def extract_device_signals(request: Request) -> tuple[str, str]:
+    raw_dev = (request.headers.get("X-Device-Id") or request.cookies.get("rubinov_dev_id") or "").strip()[:128]
+    raw_fp = (request.headers.get("X-Device-Fp") or "").strip()[:128]
+    ua = (request.headers.get("user-agent") or "").strip()
+    server_fp = hashlib.sha256(f"{raw_fp}|{ua}".encode("utf-8")).hexdigest()[:32] if (raw_fp or ua) else ""
+    return raw_dev, server_fp
+
+
+def record_and_check_ban(request: Request, user_email: Optional[str]) -> bool:
+    clean_email = (user_email or "").lower().strip()
+    if clean_email == SUPER_ADMIN:
+        return False
+
+    dev_id, fp_hash = extract_device_signals(request)
+    if not clean_email and not dev_id and not fp_hash:
+        return False
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            if clean_email:
+                cursor.execute("SELECT status FROM users WHERE email = %s", (clean_email,))
+                row = cursor.fetchone()
+                if row and row[0] == "banned":
+                    return True
+                if dev_id:
+                    cursor.execute("""
+                        INSERT INTO user_devices (user_email, device_id, fingerprint_hash, last_seen)
+                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                        ON CONFLICT (user_email, device_id) DO UPDATE
+                        SET fingerprint_hash = COALESCE(NULLIF(EXCLUDED.fingerprint_hash, ''), user_devices.fingerprint_hash),
+                            last_seen = CURRENT_TIMESTAMP
+                    """, (clean_email, dev_id, fp_hash))
+
+            if dev_id:
+                cursor.execute("""
+                    SELECT 1
+                    FROM user_devices d
+                    JOIN users u ON LOWER(u.email) = LOWER(d.user_email)
+                    WHERE d.device_id = %s AND u.status = 'banned'
+                    LIMIT 1
+                """, (dev_id,))
+                if cursor.fetchone():
+                    return True
+
+            if fp_hash:
+                cursor.execute("""
+                    SELECT 1
+                    FROM user_devices d
+                    JOIN users u ON LOWER(u.email) = LOWER(d.user_email)
+                    WHERE d.fingerprint_hash = %s AND u.status = 'banned'
+                    LIMIT 1
+                """, (fp_hash,))
+                if cursor.fetchone():
+                    return True
+
+    return False
+
+
+def get_user_status(email: Optional[str], request: Optional[Request] = None) -> str:
+    clean_email = (email or "").lower().strip()
     if clean_email == SUPER_ADMIN:
         return "admin"
+
+    if request is not None and record_and_check_ban(request, clean_email):
+        return "banned"
+
+    if not clean_email:
+        return "guest"
 
     with get_db() as conn:
         with conn.cursor() as cursor:
@@ -473,9 +553,16 @@ def generate_ai_response(
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
     user_email = request.session.get("user_email")
-    status = get_user_status(user_email)
+    status = get_user_status(user_email, request)
 
-    if not user_email:
+    if status == "banned":
+        auth_block = """
+        <div class="user-profile-card" style="border-color: rgba(239,68,68,0.45); background: rgba(239,68,68,0.08);">
+            <div style="font-size:12px; color:#fca5a5; font-weight:700;">⛔ Доступ заблокирован</div>
+            <div style="font-size:11px; color:#cbd5e1; margin-top:4px;">Зафиксирован бан на аккаунте или устройстве.</div>
+        </div>
+        """
+    elif not user_email:
         auth_block = """
         <a href="/auth/google" class="btn-google-login">
             <svg width="15" height="15" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.06H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.94l2.85-2.22.81-.63z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.06l3.66 2.84c.87-2.6 3.3-4.52 6.16-4.52z"/></svg>
@@ -514,6 +601,8 @@ def health_check():
 
 @app.get("/auth/google")
 def login_google(request: Request):
+    if record_and_check_ban(request, request.session.get("user_email")):
+        raise HTTPException(status_code=403, detail="Вход заблокирован: на устройстве обнаружен бан.")
     if not GOOGLE_CLIENT_ID:
         raise HTTPException(status_code=500, detail="GOOGLE_CLIENT_ID не настроен")
     state = secrets.token_urlsafe(24)
@@ -572,7 +661,10 @@ async def auth_google_callback(
     if not user_email:
         raise HTTPException(status_code=400, detail="Google не вернул адрес электронной почты.")
 
-    get_user_status(user_email)
+    status = get_user_status(user_email, request)
+    if status == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован (аккаунт или устройство в бане).")
+
     request.session["user_email"] = user_email
     return RedirectResponse(url=str(request.base_url), status_code=303)
 
@@ -586,15 +678,16 @@ def logout(request: Request):
 @app.get("/api/status-check")
 def status_check(request: Request):
     user_email = request.session.get("user_email")
-    status = get_user_status(user_email)
+    status = get_user_status(user_email, request)
     is_super_admin = bool(user_email and user_email.lower() == SUPER_ADMIN)
     requests_used = 0
     bonus_requests = 0
+    unread_tickets = 0
     today = time.strftime("%Y-%m-%d")
 
-    if user_email:
-        with get_db() as conn:
-            with conn.cursor() as cursor:
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            if user_email:
                 cursor.execute(
                     "SELECT requests_count, last_reset_date, bonus_requests FROM users WHERE email = %s",
                     (user_email.lower(),),
@@ -604,8 +697,18 @@ def status_check(request: Request):
                     if row[1] == today:
                         requests_used = row[0] or 0
                     bonus_requests = row[2] or 0
-    else:
-        requests_used = int(request.cookies.get("guest_requests", "0"))
+
+                if status == "admin":
+                    cursor.execute("SELECT COALESCE(SUM(unread_for_admin), 0) FROM tickets WHERE status = 'open'")
+                    unread_tickets = int(cursor.fetchone()[0] or 0)
+                else:
+                    cursor.execute(
+                        "SELECT COALESCE(SUM(unread_for_user), 0) FROM tickets WHERE user_email = %s",
+                        (user_email.lower(),),
+                    )
+                    unread_tickets = int(cursor.fetchone()[0] or 0)
+            else:
+                requests_used = int(request.cookies.get("guest_requests", "0"))
 
     return {
         "status": status,
@@ -614,13 +717,14 @@ def status_check(request: Request):
         "requests_used": requests_used,
         "daily_limit": FREE_DAILY_LIMIT if user_email else GUEST_DAILY_LIMIT,
         "bonus_requests": bonus_requests,
+        "unread_tickets": unread_tickets,
     }
 
 
 @app.get("/api/chats")
 def get_user_chats(request: Request):
     user_email = request.session.get("user_email")
-    if not user_email:
+    if not user_email or get_user_status(user_email, request) == "banned":
         return {"authenticated": False, "chats": []}
 
     clean_email = user_email.lower()
@@ -647,7 +751,7 @@ def get_user_chats(request: Request):
 @app.post("/api/chats/create")
 async def create_user_chat(request: Request):
     user_email = request.session.get("user_email")
-    if not user_email:
+    if not user_email or get_user_status(user_email, request) == "banned":
         return {"success": True, "local": True}
     body = await request.json()
     chat_id = str(body.get("id") or int(time.time() * 1000))
@@ -666,6 +770,21 @@ async def create_user_chat(request: Request):
                 (chat_id, user_email.lower(), name, pinned),
             )
     return {"success": True, "id": chat_id}
+
+
+@app.post("/api/chats/{chat_id}/clear")
+def clear_user_chat(chat_id: str, request: Request):
+    user_email = request.session.get("user_email")
+    if not user_email:
+        return {"success": True}
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("DELETE FROM chat_messages WHERE chat_id = %s", (chat_id,))
+            cursor.execute(
+                "UPDATE chats SET name = 'Новый диалог', updated_at = CURRENT_TIMESTAMP WHERE id = %s AND user_email = %s",
+                (chat_id, user_email.lower()),
+            )
+    return {"success": True}
 
 
 @app.post("/api/chats/{chat_id}/pin")
@@ -698,7 +817,7 @@ def delete_user_chat(chat_id: str, request: Request):
 
 @app.get("/api/admin/users")
 def admin_get_users(request: Request):
-    if get_user_status(request.session.get("user_email")) != "admin":
+    if get_user_status(request.session.get("user_email"), request) != "admin":
         raise HTTPException(status_code=403, detail="Доступ запрещён")
 
     with get_db() as conn:
@@ -724,7 +843,7 @@ def admin_get_users(request: Request):
 @app.post("/api/admin/update-status")
 async def admin_update_status(request: Request):
     user_email = (request.session.get("user_email") or "").lower()
-    if get_user_status(user_email) != "admin":
+    if get_user_status(user_email, request) != "admin":
         raise HTTPException(status_code=403, detail="Доступ запрещён")
 
     body = await request.json()
@@ -758,6 +877,9 @@ async def create_ticket(request: Request):
     user_email = request.session.get("user_email")
     if not user_email:
         raise HTTPException(status_code=401, detail="Войдите через Google.")
+    if get_user_status(user_email, request) == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован.")
+
     body = await request.json()
     message = (body.get("message") or "").strip()
     if not message:
@@ -766,7 +888,11 @@ async def create_ticket(request: Request):
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
-                "INSERT INTO tickets (user_email, message, status) VALUES (%s, %s, 'open') RETURNING id",
+                """
+                INSERT INTO tickets (user_email, message, status, unread_for_admin, unread_for_user)
+                VALUES (%s, %s, 'open', 1, 0)
+                RETURNING id
+                """,
                 (user_email.lower(), message),
             )
             ticket_id = cursor.fetchone()[0]
@@ -785,11 +911,27 @@ def get_my_tickets(request: Request):
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
-                "SELECT id, message, status, created_at FROM tickets WHERE user_email = %s ORDER BY updated_at DESC",
+                """
+                SELECT id, message, status, unread_for_user, created_at
+                FROM tickets
+                WHERE user_email = %s
+                ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, updated_at DESC
+                """,
                 (user_email.lower(),),
             )
             rows = cursor.fetchall()
-    return {"tickets": [{"id": r[0], "message": r[1], "status": r[2], "created_at": str(r[3])} for r in rows]}
+    return {
+        "tickets": [
+            {
+                "id": r[0],
+                "message": r[1],
+                "status": r[2],
+                "unread_count": r[3] or 0,
+                "created_at": str(r[4]),
+            }
+            for r in rows
+        ]
+    }
 
 
 @app.get("/api/tickets/{ticket_id}")
@@ -797,7 +939,8 @@ def get_ticket_detail(ticket_id: int, request: Request):
     user_email = (request.session.get("user_email") or "").lower().strip()
     if not user_email:
         raise HTTPException(status_code=401, detail="Войдите через Google.")
-    is_admin = get_user_status(user_email) == "admin"
+    role = get_user_status(user_email, request)
+    is_admin = role == "admin"
 
     with get_db() as conn:
         with conn.cursor() as cursor:
@@ -810,6 +953,11 @@ def get_ticket_detail(ticket_id: int, request: Request):
                 raise HTTPException(status_code=404, detail="Тикет не найден.")
             if not is_admin and t_row[1].lower() != user_email:
                 raise HTTPException(status_code=403, detail="Доступ запрещён.")
+
+            if is_admin:
+                cursor.execute("UPDATE tickets SET unread_for_admin = 0 WHERE id = %s", (ticket_id,))
+            else:
+                cursor.execute("UPDATE tickets SET unread_for_user = 0 WHERE id = %s", (ticket_id,))
 
             cursor.execute(
                 "SELECT id, sender, sender_role, message, created_at FROM ticket_messages WHERE ticket_id = %s ORDER BY id ASC",
@@ -825,13 +973,13 @@ def get_ticket_detail(ticket_id: int, request: Request):
                 }
                 for m in cursor.fetchall()
             ]
-            if not msgs and t_row[2]:
+            if not msgs and t_row[2] and t_row[3] != "closed":
                 msgs.append({
                     "id": 0,
                     "sender": t_row[1],
                     "sender_role": "user",
                     "message": t_row[2],
-                    "created_at": str(t_row[3]),
+                    "created_at": str(t_row[4]),
                 })
 
     return {
@@ -851,7 +999,9 @@ async def reply_ticket(ticket_id: int, request: Request):
     user_email = (request.session.get("user_email") or "").lower().strip()
     if not user_email:
         raise HTTPException(status_code=401, detail="Войдите через Google.")
-    role = get_user_status(user_email)
+    role = get_user_status(user_email, request)
+    if role == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован.")
     is_admin = role == "admin"
 
     body = await request.json()
@@ -867,37 +1017,97 @@ async def reply_ticket(ticket_id: int, request: Request):
             if not is_admin and t_row[1].lower() != user_email:
                 raise HTTPException(status_code=403, detail="Доступ запрещён.")
 
-            if message:
+            if message and t_row[2] != "closed":
                 sender_role = "admin" if is_admin else "user"
                 cursor.execute(
                     "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, %s, %s)",
                     (ticket_id, user_email, sender_role, message),
                 )
+                if is_admin:
+                    cursor.execute(
+                        """
+                        UPDATE tickets
+                        SET unread_for_user = COALESCE(unread_for_user, 0) + 1,
+                            unread_for_admin = 0,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s
+                        """,
+                        (ticket_id,),
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        UPDATE tickets
+                        SET unread_for_admin = COALESCE(unread_for_admin, 0) + 1,
+                            updated_at = CURRENT_TIMESTAMP
+                        WHERE id = %s
+                        """,
+                        (ticket_id,),
+                    )
+
+            if new_status == "closed" and (is_admin or t_row[1].lower() == user_email):
+                # Закрываем заявку и стираем переписку тикета
+                cursor.execute("DELETE FROM ticket_messages WHERE ticket_id = %s", (ticket_id,))
                 cursor.execute(
-                    "UPDATE tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                    """
+                    UPDATE tickets
+                    SET status = 'closed',
+                        message = 'Заявка закрыта, чат очищен',
+                        unread_for_admin = 0,
+                        unread_for_user = 0,
+                        updated_at = CURRENT_TIMESTAMP
+                    WHERE id = %s
+                    """,
                     (ticket_id,),
                 )
-
-            if new_status in ("open", "closed") and (is_admin or new_status == "closed"):
+            elif new_status == "open" and is_admin:
                 cursor.execute(
-                    "UPDATE tickets SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
-                    (new_status, ticket_id),
+                    "UPDATE tickets SET status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                    (ticket_id,),
                 )
 
     return {"success": True}
 
 
 @app.get("/api/admin/tickets")
-def admin_get_tickets(request: Request):
-    if get_user_status(request.session.get("user_email")) != "admin":
+def admin_get_tickets(request: Request, sort: str = "queue"):
+    if get_user_status(request.session.get("user_email"), request) != "admin":
         raise HTTPException(status_code=403, detail="Доступ запрещён")
+
+    order_sql = (
+        """
+        CASE WHEN status = 'open' THEN 0 ELSE 1 END,
+        CASE WHEN status = 'open' AND COALESCE(unread_for_admin, 0) > 0 THEN 0 ELSE 1 END,
+        created_at ASC
+        """
+        if sort != "latest"
+        else """
+        CASE WHEN status = 'open' THEN 0 ELSE 1 END,
+        updated_at DESC
+        """
+    )
+
     with get_db() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("SELECT id, user_email, message, status, updated_at FROM tickets ORDER BY updated_at DESC")
+            cursor.execute(
+                f"""
+                SELECT id, user_email, message, status, unread_for_admin, created_at, updated_at
+                FROM tickets
+                ORDER BY {order_sql}
+                """
+            )
             rows = cursor.fetchall()
     return {
         "tickets": [
-            {"id": r[0], "user_email": r[1], "message": r[2], "status": r[3], "created_at": str(r[4])}
+            {
+                "id": r[0],
+                "user_email": r[1],
+                "message": r[2],
+                "status": r[3],
+                "unread_count": r[4] or 0,
+                "created_at": str(r[5]),
+                "updated_at": str(r[6]),
+            }
             for r in rows
         ]
     }
@@ -918,9 +1128,9 @@ async def chat_endpoint(
         client_ip = request.client.host if request.client else "unknown"
         check_rate_limit(clean_email or client_ip, max_per_minute=25)
 
-        status = get_user_status(user_email)
+        status = get_user_status(user_email, request)
         if status == "banned":
-            raise HTTPException(status_code=403, detail="Ваш аккаунт заблокирован.")
+            raise HTTPException(status_code=403, detail="Доступ заблокирован: на аккаунте или устройстве действует бан.")
 
         if not prompt.strip() and not file:
             raise HTTPException(status_code=400, detail="Введите сообщение или прикрепите изображение.")
@@ -1100,12 +1310,29 @@ HTML_TEMPLATE = """
 
         .sidebar-quick-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 14px; }
         .btn-side-action {
+            position: relative;
             background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: #e2e8f0;
             padding: 8px; border-radius: 10px; font-size: 11px; font-weight: 600; cursor: pointer;
             display: flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.2s;
         }
         .btn-side-action:hover { background: rgba(255, 255, 255, 0.07); color: #fff; }
         .btn-side-vip { border-color: rgba(168, 85, 247, 0.35); background: rgba(168, 85, 247, 0.1); color: #f3e8ff; }
+
+        .red-alert-badge {
+            display: none;
+            align-items: center;
+            justify-content: center;
+            min-width: 16px;
+            height: 16px;
+            padding: 0 5px;
+            border-radius: 999px;
+            background: #ef4444;
+            color: #fff;
+            font-size: 10px;
+            font-weight: 800;
+            box-shadow: 0 0 10px rgba(239, 68, 68, 0.75);
+        }
+        .red-alert-badge.visible { display: inline-flex; }
 
         .chats-header { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-muted); font-weight: 700; margin-bottom: 6px; padding: 0 4px; text-transform: uppercase; letter-spacing: 0.8px; }
         #chats-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
@@ -1150,11 +1377,10 @@ HTML_TEMPLATE = """
         .badge-vip { background: rgba(168, 85, 247, 0.22); color: #e9d5ff; border: 1px solid rgba(168,85,247,0.4); }
         .badge-free { background: rgba(148, 163, 184, 0.15); color: #cbd5e1; border: 1px solid rgba(148, 163, 184, 0.25); }
         .badge-admin { background: rgba(234, 179, 8, 0.22); color: #fde047; border: 1px solid rgba(234,179,8,0.4); }
-        .badge-banned { background: rgba(148, 163, 184, 0.2); color: #e2e8f0; }
+        .badge-banned { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }
         .badge-open, .badge-pending { background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
         .badge-closed, .badge-replied { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
 
-        /* Выдвижное окно справа (Right Drawer) в стиле боковой панели */
         #drawer-pill-btn {
             position: fixed;
             right: 18px;
@@ -1197,7 +1423,7 @@ HTML_TEMPLATE = """
             position: fixed;
             top: 0;
             right: 0;
-            width: 400px;
+            width: 410px;
             max-width: 100vw;
             height: 100dvh;
             background: rgba(8, 11, 19, 0.98);
@@ -1228,6 +1454,26 @@ HTML_TEMPLATE = """
             align-items: center;
             gap: 6px;
         }
+        .drawer-tab-wrap {
+            position: relative;
+            display: inline-flex;
+            flex-direction: column;
+            align-items: center;
+        }
+        .drawer-above-indicator {
+            display: none;
+            align-items: center;
+            gap: 4px;
+            font-size: 9.5px;
+            font-weight: 800;
+            color: #fca5a5;
+            background: rgba(239, 68, 68, 0.18);
+            border: 1px solid rgba(239, 68, 68, 0.45);
+            padding: 1px 6px;
+            border-radius: 999px;
+            margin-bottom: 3px;
+        }
+        .drawer-above-indicator.visible { display: inline-flex; }
         .drawer-tab {
             background: rgba(255, 255, 255, 0.04);
             border: 1px solid var(--border-color);
@@ -1238,6 +1484,9 @@ HTML_TEMPLATE = """
             font-weight: 700;
             cursor: pointer;
             transition: all 0.18s;
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
         }
         .drawer-tab.active {
             background: var(--accent-gradient);
@@ -1272,7 +1521,18 @@ HTML_TEMPLATE = """
             gap: 8px;
             font-size: 11.5px;
             color: #e2e8f0;
+            flex-wrap: wrap;
         }
+
+        .drawer-queue-bar {
+            padding: 8px 14px;
+            border-bottom: 1px solid var(--border-color);
+            background: rgba(6, 9, 16, 0.9);
+            display: none;
+            flex-direction: column;
+            gap: 6px;
+        }
+        .drawer-queue-bar.visible { display: flex; }
 
         .drawer-body {
             flex: 1;
@@ -1311,6 +1571,23 @@ HTML_TEMPLATE = """
             gap: 8px;
         }
 
+        .quick-macros {
+            display: none;
+            gap: 5px;
+            flex-wrap: wrap;
+        }
+        .quick-macros.visible { display: flex; }
+        .macro-chip {
+            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid var(--border-color);
+            color: #cbd5e1;
+            padding: 4px 8px;
+            border-radius: 7px;
+            font-size: 10.5px;
+            cursor: pointer;
+        }
+        .macro-chip:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+
         #admin-modal, #user-support-modal, #vip-modal, #ticket-detail-modal, #toast-container {
             display: none; position: fixed; inset: 0;
             background: rgba(1, 2, 4, 0.85); backdrop-filter: blur(10px); z-index: 100;
@@ -1347,11 +1624,12 @@ HTML_TEMPLATE = """
 
         .admin-nav-tabs, .admin-filters {
             display: flex; gap: 6px; padding: 10px 18px; background: rgba(5, 7, 13, 0.96);
-            border-bottom: 1px solid var(--border-color); flex-wrap: wrap;
+            border-bottom: 1px solid var(--border-color); flex-wrap: wrap; align-items: center;
         }
         .tab-btn, .filter-btn {
             background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color); color: var(--text-muted);
             padding: 6px 12px; border-radius: 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+            display: inline-flex; align-items: center; gap: 6px;
         }
         .tab-btn.active { background: var(--accent-gradient); color: #fff; border-color: transparent; }
         .filter-btn.active { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.25); color: #fff; }
@@ -1370,6 +1648,7 @@ HTML_TEMPLATE = """
             border-radius: 12px; padding: 12px 14px; margin-bottom: 9px; display: flex; flex-direction: column; gap: 7px;
             cursor: pointer; transition: all 0.18s;
         }
+        .ticket-card.has-unread { border-color: rgba(239, 68, 68, 0.5); background: rgba(239, 68, 68, 0.06); }
         .ticket-card:hover { background: rgba(255, 255, 255, 0.065); border-color: rgba(255, 255, 255, 0.22); }
         .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); gap: 8px; }
         .ticket-msg { font-size: 12.5px; color: #f1f5f9; line-height: 1.45; background: rgba(0,0,0,0.28); padding: 8px 10px; border-radius: 8px; }
@@ -1578,26 +1857,53 @@ HTML_TEMPLATE = """
     <button type="button" id="drawer-pill-btn" onclick="toggleRightDrawer(true)">
         <span class="pill-online-dot"></span>
         <span>Панель • Чат и тикеты</span>
+        <span class="red-alert-badge" id="pill-unread-badge">0</span>
     </button>
 
     <!-- Выдвижное окно справа (Right Drawer) -->
     <aside id="right-drawer">
         <div class="drawer-top">
             <div class="drawer-tabs">
-                <button type="button" class="drawer-tab active" id="dtab-chat" onclick="switchDrawerTab('chat')">💬 Чат</button>
-                <button type="button" class="drawer-tab" id="dtab-tickets" onclick="switchDrawerTab('tickets')">🎫 Тикеты</button>
+                <div class="drawer-tab-wrap">
+                    <button type="button" class="drawer-tab active" id="dtab-chat" onclick="switchDrawerTab('chat')">💬 Чат</button>
+                </div>
+                <div class="drawer-tab-wrap">
+                    <span class="drawer-above-indicator" id="drawer-above-ticket-alert">● Новый тикет</span>
+                    <button type="button" class="drawer-tab" id="dtab-tickets" onclick="switchDrawerTab('tickets')">
+                        <span>🎫 Тикеты</span>
+                        <span class="red-alert-badge" id="drawer-ticket-badge">0</span>
+                    </button>
+                </div>
             </div>
             <button type="button" class="drawer-close-btn" title="Скрыть панель" onclick="toggleRightDrawer(false)">→</button>
         </div>
 
         <div class="drawer-subbar">
             <span id="drawer-status-line">Быстрый доступ к чату и тикетам</span>
-            <button type="button" class="filter-btn" id="drawer-back-btn" style="display:none; padding:3px 8px; font-size:10.5px;" onclick="drawerBackToTickets()">← К списку</button>
+            <div style="display:flex; gap:6px; align-items:center;">
+                <button type="button" class="filter-btn" id="drawer-clear-chat-btn" style="padding:3px 8px; font-size:10.5px;" onclick="clearCurrentChat()">Очистить чат</button>
+                <button type="button" class="filter-btn" id="drawer-back-btn" style="display:none; padding:3px 8px; font-size:10.5px;" onclick="drawerBackToTickets()">← К списку</button>
+            </div>
+        </div>
+
+        <div class="drawer-queue-bar" id="drawer-queue-bar">
+            <div style="display:flex; gap:6px; align-items:center; justify-content:space-between;">
+                <div style="display:flex; gap:5px;">
+                    <button type="button" class="filter-btn active" id="qsort-queue" style="padding:4px 8px; font-size:10.5px;" onclick="setDrawerQueueSort('queue')">Очередь (FIFO)</button>
+                    <button type="button" class="filter-btn" id="qsort-latest" style="padding:4px 8px; font-size:10.5px;" onclick="setDrawerQueueSort('latest')">Свежие</button>
+                </div>
+                <input type="text" id="drawer-ticket-search" oninput="renderDrawerContent()" placeholder="Поиск #ID / email..." style="width:140px; background:rgba(255,255,255,0.04); border:1px solid var(--border-color); color:#fff; padding:4px 8px; border-radius:7px; font-size:11px; outline:none;" />
+            </div>
         </div>
 
         <div class="drawer-body" id="drawer-body"></div>
 
         <div class="drawer-footer" id="drawer-footer">
+            <div class="quick-macros" id="drawer-quick-macros">
+                <button type="button" class="macro-chip" onclick="insertDrawerMacro('Принял в работу, разбираюсь с вопросом.')">Принял в работу</button>
+                <button type="button" class="macro-chip" onclick="insertDrawerMacro('Уточните, пожалуйста, подробности или скриншот.')">Уточнить детали</button>
+                <button type="button" class="macro-chip" onclick="insertDrawerMacro('Вопрос решён, закрываю заявку.')">Закрыть после ответа</button>
+            </div>
             <form onsubmit="handleDrawerSubmit(event)" style="display:flex; gap:7px; align-items:center;">
                 <input type="text" id="drawer-input" placeholder="Написать сообщение..." style="flex:1; background:rgba(255,255,255,0.04); border:1px solid var(--border-color); color:#fff; padding:9px 11px; border-radius:10px; font-size:12.5px; outline:none;" />
                 <button type="submit" class="btn-action" id="drawer-send-btn" style="min-width:74px; padding:9px 12px; font-size:12px;">Ок</button>
@@ -1626,7 +1932,7 @@ HTML_TEMPLATE = """
             <div style="padding:12px 16px; border-top:1px solid var(--border-color); background:rgba(10,14,23,0.95); display:flex; flex-direction:column; gap:8px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                     <span id="ticket-detail-status-badge" class="status-badge badge-open">open</span>
-                    <button type="button" class="filter-btn" id="ticket-toggle-status-btn" onclick="toggleTicketStatus()">Закрыть тикет</button>
+                    <button type="button" class="filter-btn" id="ticket-toggle-status-btn" onclick="toggleTicketStatus()">Закрыть и очистить</button>
                 </div>
                 <form onsubmit="sendTicketReply(event)" style="display:flex; gap:8px;">
                     <input type="text" id="ticket-reply-input" placeholder="Написать ответ в тикет..." style="flex:1; background:rgba(0,0,0,0.35); border:1px solid var(--border-color); color:#fff; padding:9px 12px; border-radius:10px; font-size:12.5px; outline:none;" />
@@ -1664,7 +1970,13 @@ HTML_TEMPLATE = """
 
             <div class="admin-nav-tabs">
                 <button type="button" class="tab-btn active" id="tab-users-btn" onclick="switchAdminTab('users')">👥 Пользователи</button>
-                <button type="button" class="tab-btn" id="tab-tickets-btn" onclick="switchAdminTab('tickets')">💬 Тикеты</button>
+                <div style="display:inline-flex; flex-direction:column; align-items:center;">
+                    <span class="drawer-above-indicator" id="admin-above-ticket-alert">● Новые тикеты</span>
+                    <button type="button" class="tab-btn" id="tab-tickets-btn" onclick="switchAdminTab('tickets')">
+                        <span>💬 Очередь тикетов</span>
+                        <span class="red-alert-badge" id="admin-tab-ticket-badge">0</span>
+                    </button>
+                </div>
             </div>
 
             <div id="admin-tab-users" style="display: flex; flex-direction: column; flex: 1; overflow: hidden;">
@@ -1673,6 +1985,7 @@ HTML_TEMPLATE = """
                     <button type="button" class="filter-btn" onclick="filterAdminUsers('admin', this)">👑 Админы</button>
                     <button type="button" class="filter-btn" onclick="filterAdminUsers('vip', this)">💎 VIP</button>
                     <button type="button" class="filter-btn" onclick="filterAdminUsers('free', this)">👤 Free</button>
+                    <button type="button" class="filter-btn" onclick="filterAdminUsers('banned', this)">⛔ В бане</button>
                 </div>
                 <div class="admin-content">
                     <table class="admin-table">
@@ -1690,6 +2003,10 @@ HTML_TEMPLATE = """
             </div>
 
             <div id="admin-tab-tickets" style="display: none; flex-direction: column; flex: 1; overflow: hidden;">
+                <div class="admin-filters">
+                    <button type="button" class="filter-btn active" id="admin-sort-queue-btn" onclick="setAdminQueueSort('queue')">Очередь (FIFO — старые первыми)</button>
+                    <button type="button" class="filter-btn" id="admin-sort-latest-btn" onclick="setAdminQueueSort('latest')">Свежие сверху</button>
+                </div>
                 <div class="admin-content" id="admin-tickets-list"></div>
             </div>
         </div>
@@ -1720,7 +2037,10 @@ HTML_TEMPLATE = """
 
         <div class="sidebar-quick-actions">
             <button type="button" class="btn-side-action btn-side-vip" onclick="toggleVipModal(true)">Скоро • Тарифы</button>
-            <button type="button" class="btn-side-action" onclick="toggleUserSupportModal(true)">🆘 Поддержка</button>
+            <button type="button" class="btn-side-action" onclick="toggleUserSupportModal(true)">
+                <span>🆘 Поддержка</span>
+                <span class="red-alert-badge" id="sidebar-support-badge">0</span>
+            </button>
         </div>
 
         <div class="chats-header"><span>История чатов (<span id="chat-count">1</span>/10)</span></div>
@@ -1730,7 +2050,7 @@ HTML_TEMPLATE = """
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v4.0</span>
+                <span style="font-size:10px; opacity:0.65;">v4.1</span>
             </div>
         </div>
     </div>
@@ -1782,6 +2102,36 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
+        function getOrCreateDeviceSignals() {
+            let devId = localStorage.getItem('rubinov_device_id_v1');
+            if (!devId) {
+                devId = 'dev_' + Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
+                localStorage.setItem('rubinov_device_id_v1', devId);
+            }
+            document.cookie = `rubinov_dev_id=${encodeURIComponent(devId)}; path=/; max-age=31536000; SameSite=Lax`;
+            const rawFp = [
+                screen.width + 'x' + screen.height,
+                navigator.language || '',
+                Intl.DateTimeFormat().resolvedOptions().timeZone || '',
+                navigator.platform || ''
+            ].join('|');
+            let hash = 0;
+            for (let i = 0; i < rawFp.length; i++) {
+                hash = ((hash << 5) - hash) + rawFp.charCodeAt(i);
+                hash |= 0;
+            }
+            return { devId, fpHash: 'fp_' + Math.abs(hash).toString(16) };
+        }
+
+        const DEVICE_SIGNALS = getOrCreateDeviceSignals();
+        const originalFetch = window.fetch.bind(window);
+        window.fetch = function(url, options = {}) {
+            const headers = new Headers(options.headers || {});
+            headers.set('X-Device-Id', DEVICE_SIGNALS.devId);
+            headers.set('X-Device-Fp', DEVICE_SIGNALS.fpHash);
+            return originalFetch(url, { ...options, headers });
+        };
+
         let chats = JSON.parse(localStorage.getItem('rubinov_chats_v40') || '[]');
         let currentChatId = localStorage.getItem('rubinov_active_chat_v40') || null;
         let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v40') || '2.5';
@@ -1795,11 +2145,14 @@ HTML_TEMPLATE = """
         let currentFilter = 'all';
         let myCurrentStatus = 'guest';
         let windowCurrentUserEmail = '';
-        let statusDataCache = { requests_used: 0, daily_limit: 50, bonus_requests: 0 };
+        let statusDataCache = { requests_used: 0, daily_limit: 50, bonus_requests: 0, unread_tickets: 0 };
         let activeTicketId = null;
         let activeTicketStatus = 'open';
         let drawerTab = 'chat';
         let drawerSelectedTicketId = null;
+        let drawerQueueSort = 'queue';
+        let adminQueueSort = 'queue';
+        let drawerTicketsCache = [];
 
         const SUPER_ADMIN_EMAIL = "8914rpwtutw@gmail.com".toLowerCase();
 
@@ -1808,6 +2161,27 @@ HTML_TEMPLATE = """
             document.getElementById('toast-msg').textContent = text;
             container.classList.add('active');
             setTimeout(() => container.classList.remove('active'), 2200);
+        }
+
+        function applyUnreadBadges(count) {
+            const n = Math.max(0, Number(count || 0));
+            const label = n > 0 ? String(n) : '0';
+            ['pill-unread-badge', 'drawer-ticket-badge', 'admin-tab-ticket-badge', 'sidebar-support-badge'].forEach(id => {
+                const el = document.getElementById(id);
+                if (!el) return;
+                el.textContent = label;
+                el.classList.toggle('visible', n > 0);
+            });
+            const aboveDrawer = document.getElementById('drawer-above-ticket-alert');
+            if (aboveDrawer) {
+                aboveDrawer.textContent = `● Новых: ${n}`;
+                aboveDrawer.classList.toggle('visible', n > 0 && myCurrentStatus === 'admin');
+            }
+            const aboveAdmin = document.getElementById('admin-above-ticket-alert');
+            if (aboveAdmin) {
+                aboveAdmin.textContent = `● Ожидают ответа: ${n}`;
+                aboveAdmin.classList.toggle('visible', n > 0 && myCurrentStatus === 'admin');
+            }
         }
 
         function toggleRightDrawer(open) {
@@ -1835,13 +2209,42 @@ HTML_TEMPLATE = """
             renderDrawerContent();
         }
 
+        function setDrawerQueueSort(sortMode) {
+            drawerQueueSort = sortMode;
+            document.getElementById('qsort-queue').classList.toggle('active', sortMode === 'queue');
+            document.getElementById('qsort-latest').classList.toggle('active', sortMode === 'latest');
+            drawerTicketsCache = [];
+            renderDrawerContent();
+        }
+
+        function insertDrawerMacro(text) {
+            const inp = document.getElementById('drawer-input');
+            inp.value = text;
+            inp.focus();
+        }
+
+        async function clearCurrentChat() {
+            const activeChat = chats.find(c => c.id === currentChatId);
+            if (!activeChat) return;
+            activeChat.messages = [];
+            activeChat.name = 'Новый диалог';
+            saveState();
+            fetch(`/api/chats/${activeChat.id}/clear`, { method: 'POST' }).catch(() => {});
+            showToast('Чат очищен');
+            if (drawerTab === 'chat') renderDrawerContent();
+        }
+
         async function renderDrawerContent() {
             const bodyEl = document.getElementById('drawer-body');
             const statusLine = document.getElementById('drawer-status-line');
             const inputEl = document.getElementById('drawer-input');
             const sendBtn = document.getElementById('drawer-send-btn');
+            const queueBar = document.getElementById('drawer-queue-bar');
+            const macrosEl = document.getElementById('drawer-quick-macros');
 
             if (drawerTab === 'chat') {
+                queueBar.classList.remove('visible');
+                macrosEl.classList.remove('visible');
                 const activeChat = chats.find(c => c.id === currentChatId);
                 statusLine.textContent = `Чат: ${sanitizeChatName(activeChat ? activeChat.name : 'Новый диалог')}`;
                 inputEl.placeholder = 'Быстрый вопрос в чат...';
@@ -1863,12 +2266,16 @@ HTML_TEMPLATE = """
             }
 
             if (!windowCurrentUserEmail) {
+                queueBar.classList.remove('visible');
+                macrosEl.classList.remove('visible');
                 statusLine.textContent = 'Требуется вход через Google';
                 bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; padding:12px;">Войдите через Google, чтобы просматривать и создавать тикеты.</div>';
                 return;
             }
 
             if (drawerSelectedTicketId) {
+                queueBar.classList.remove('visible');
+                macrosEl.classList.toggle('visible', myCurrentStatus === 'admin');
                 document.getElementById('drawer-back-btn').style.display = 'inline-block';
                 statusLine.textContent = `Тикет #${drawerSelectedTicketId}`;
                 inputEl.placeholder = 'Написать ответ в тикет...';
@@ -1886,7 +2293,7 @@ HTML_TEMPLATE = """
                     const topHtml = `
                         <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
                             <span class="status-badge badge-${st}">${st}</span>
-                            <button type="button" class="filter-btn" style="padding:4px 8px; font-size:10.5px;" onclick="drawerToggleTicketStatus(${drawerSelectedTicketId}, '${st}')">${st === 'open' ? 'Закрыть' : 'Открыть'}</button>
+                            <button type="button" class="filter-btn" style="padding:4px 8px; font-size:10.5px;" onclick="drawerToggleTicketStatus(${drawerSelectedTicketId}, '${st}')">${st === 'open' ? 'Закрыть и стереть чат' : 'Открыть снова'}</button>
                         </div>
                     `;
                     const msgsHtml = (data.messages || []).map(m => `
@@ -1898,33 +2305,49 @@ HTML_TEMPLATE = """
                             <div>${escapeHtml(m.message)}</div>
                         </div>
                     `).join('');
-                    bodyEl.innerHTML = topHtml + `<div class="ticket-thread">${msgsHtml || '<div style="color:var(--text-muted);">Сообщений нет</div>'}</div>`;
+                    bodyEl.innerHTML = topHtml + `<div class="ticket-thread">${msgsHtml || '<div style="color:var(--text-muted);">Переписка пуста или очищена после закрытия.</div>'}</div>`;
                     bodyEl.scrollTop = bodyEl.scrollHeight;
+                    checkUserStatusRealtime();
                 } catch (e) {
                     bodyEl.innerHTML = '<div style="color:#fca5a5; font-size:12px;">Ошибка сети.</div>';
                 }
                 return;
             }
 
-            statusLine.textContent = myCurrentStatus === 'admin' ? 'Все тикеты (Админ)' : 'Мои тикеты';
+            macrosEl.classList.remove('visible');
+            queueBar.classList.toggle('visible', myCurrentStatus === 'admin');
+            statusLine.textContent = myCurrentStatus === 'admin' ? 'Очередь тикетов (Админ)' : 'Мои тикеты';
             inputEl.placeholder = 'Новый тикет: опишите вопрос...';
             sendBtn.textContent = 'Создать';
-            bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px;">Загрузка тикетов...</div>';
 
             try {
-                const endpoint = myCurrentStatus === 'admin' ? '/api/admin/tickets' : '/api/tickets/my';
+                const endpoint = myCurrentStatus === 'admin'
+                    ? `/api/admin/tickets?sort=${encodeURIComponent(drawerQueueSort)}`
+                    : '/api/tickets/my';
                 const res = await fetch(endpoint);
                 const data = await res.json();
-                const list = data.tickets || [];
+                drawerTicketsCache = data.tickets || [];
+                const q = (document.getElementById('drawer-ticket-search')?.value || '').trim().toLowerCase();
+                const list = q
+                    ? drawerTicketsCache.filter(t =>
+                        String(t.id).includes(q) ||
+                        (t.user_email || '').toLowerCase().includes(q) ||
+                        (t.message || '').toLowerCase().includes(q)
+                    )
+                    : drawerTicketsCache;
+
                 if (list.length === 0) {
                     bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; padding:12px;">Тикетов пока нет. Напишите текст ниже, чтобы создать обращение.</div>';
                     return;
                 }
-                bodyEl.innerHTML = list.map(t => `
-                    <div class="ticket-card" style="margin-bottom:0;" onclick="drawerOpenTicket(${t.id})">
+                bodyEl.innerHTML = list.map((t, idx) => `
+                    <div class="ticket-card ${(t.unread_count || 0) > 0 ? 'has-unread' : ''}" style="margin-bottom:0;" onclick="drawerOpenTicket(${t.id})">
                         <div class="ticket-header">
-                            <span><b>#${t.id}</b>${t.user_email ? ' • ' + escapeHtml(t.user_email) : ''}</span>
-                            <span class="status-badge badge-${t.status}">${t.status}</span>
+                            <span><b>#${t.id}</b>${myCurrentStatus === 'admin' ? ` • поз. ${idx + 1}` : ''}${t.user_email ? ' • ' + escapeHtml(t.user_email) : ''}</span>
+                            <div style="display:flex; align-items:center; gap:5px;">
+                                ${(t.unread_count || 0) > 0 ? `<span class="red-alert-badge visible">${t.unread_count}</span>` : ''}
+                                <span class="status-badge badge-${t.status}">${t.status}</span>
+                            </div>
                         </div>
                         <div class="ticket-msg">${escapeHtml(t.message)}</div>
                     </div>
@@ -1948,8 +2371,9 @@ HTML_TEMPLATE = """
                 body: JSON.stringify({ status: nextSt })
             });
             if (res.ok) {
-                showToast(nextSt === 'closed' ? 'Тикет закрыт' : 'Тикет открыт');
+                showToast(nextSt === 'closed' ? 'Заявка закрыта, переписка стёрта' : 'Тикет открыт');
                 renderDrawerContent();
+                checkUserStatusRealtime();
             }
         }
 
@@ -1982,6 +2406,7 @@ HTML_TEMPLATE = """
                     input.value = '';
                     showToast('Ответ отправлен');
                     renderDrawerContent();
+                    checkUserStatusRealtime();
                 }
             } else {
                 const res = await fetch('/api/tickets/create', {
@@ -1991,8 +2416,9 @@ HTML_TEMPLATE = """
                 });
                 if (res.ok) {
                     input.value = '';
-                    showToast('Тикет создан');
+                    showToast('Тикет отправлен в очередь');
                     renderDrawerContent();
+                    checkUserStatusRealtime();
                 }
             }
         }
@@ -2040,7 +2466,10 @@ HTML_TEMPLATE = """
         function updateLimitLabel() {
             const limitEl = document.getElementById('sidebar-limit-info');
             if (!limitEl) return;
-            if (myCurrentStatus === 'vip' || myCurrentStatus === 'admin') {
+            if (myCurrentStatus === 'banned') {
+                limitEl.textContent = '⛔ Заблокирован';
+                limitEl.style.color = '#fca5a5';
+            } else if (myCurrentStatus === 'vip' || myCurrentStatus === 'admin') {
                 limitEl.textContent = '♾ Безлимит';
                 limitEl.style.color = '#c084fc';
             } else {
@@ -2123,13 +2552,15 @@ HTML_TEMPLATE = """
                     statusDataCache = {
                         requests_used: data.requests_used || 0,
                         daily_limit: data.daily_limit || 50,
-                        bonus_requests: data.bonus_requests || 0
+                        bonus_requests: data.bonus_requests || 0,
+                        unread_tickets: data.unread_tickets || 0
                     };
                     if (myCurrentStatus !== 'guest' && myCurrentStatus !== data.status) {
                         location.reload();
                     }
                     myCurrentStatus = data.status;
                     updateLimitLabel();
+                    applyUnreadBadges(statusDataCache.unread_tickets);
                 }
             } catch (e) {}
         }
@@ -2218,6 +2649,13 @@ HTML_TEMPLATE = """
             }
         }
 
+        function setAdminQueueSort(mode) {
+            adminQueueSort = mode;
+            document.getElementById('admin-sort-queue-btn').classList.toggle('active', mode === 'queue');
+            document.getElementById('admin-sort-latest-btn').classList.toggle('active', mode === 'latest');
+            loadAdminTickets();
+        }
+
         async function loadAdminUsers() {
             const tbody = document.getElementById('admin-users-list');
             tbody.innerHTML = '<tr><td colspan="4" style="text-align:center; color:var(--text-muted);">Загрузка...</td></tr>';
@@ -2278,6 +2716,7 @@ HTML_TEMPLATE = """
             });
             showToast('Статус обновлён');
             loadAdminUsers();
+            checkUserStatusRealtime();
         }
 
         async function grantBonus(email) {
@@ -2292,21 +2731,24 @@ HTML_TEMPLATE = """
 
         async function loadAdminTickets() {
             const container = document.getElementById('admin-tickets-list');
-            const res = await fetch('/api/admin/tickets');
+            const res = await fetch(`/api/admin/tickets?sort=${encodeURIComponent(adminQueueSort)}`);
             const data = await res.json();
             container.innerHTML = '';
             if (data.tickets.length === 0) {
                 container.innerHTML = '<div style="text-align:center; color:var(--text-muted); padding:20px;">Нет тикетов.</div>';
                 return;
             }
-            data.tickets.forEach(t => {
+            data.tickets.forEach((t, idx) => {
                 const card = document.createElement('div');
-                card.className = 'ticket-card';
+                card.className = `ticket-card ${(t.unread_count || 0) > 0 ? 'has-unread' : ''}`;
                 card.onclick = () => openTicketDetail(t.id);
                 card.innerHTML = `
                     <div class="ticket-header">
-                        <span><b>Тикет #${t.id}</b> | ${escapeHtml(t.user_email)}</span>
-                        <span class="status-badge badge-${t.status}">${t.status}</span>
+                        <span><b>#${idx + 1} в очереди</b> • Тикет #${t.id} | ${escapeHtml(t.user_email)}</span>
+                        <div style="display:flex; align-items:center; gap:6px;">
+                            ${(t.unread_count || 0) > 0 ? `<span class="red-alert-badge visible">${t.unread_count}</span>` : ''}
+                            <span class="status-badge badge-${t.status}">${t.status}</span>
+                        </div>
                     </div>
                     <div class="ticket-msg">${escapeHtml(t.message)}</div>
                 `;
@@ -2339,10 +2781,16 @@ HTML_TEMPLATE = """
             container.innerHTML = '';
             data.tickets.forEach(t => {
                 const item = document.createElement('div');
-                item.className = 'ticket-card';
+                item.className = `ticket-card ${(t.unread_count || 0) > 0 ? 'has-unread' : ''}`;
                 item.onclick = () => openTicketDetail(t.id);
                 item.innerHTML = `
-                    <div class="ticket-header"><span>Тикет #${t.id}</span><span class="status-badge badge-${t.status}">${t.status}</span></div>
+                    <div class="ticket-header">
+                        <span>Тикет #${t.id}</span>
+                        <div style="display:flex; align-items:center; gap:6px;">
+                            ${(t.unread_count || 0) > 0 ? `<span class="red-alert-badge visible">${t.unread_count}</span>` : ''}
+                            <span class="status-badge badge-${t.status}">${t.status}</span>
+                        </div>
+                    </div>
                     <div class="ticket-msg">${escapeHtml(t.message)}</div>
                 `;
                 container.appendChild(item);
@@ -2373,10 +2821,10 @@ HTML_TEMPLATE = """
                 badge.className = `status-badge badge-${activeTicketStatus}`;
 
                 const toggleBtn = document.getElementById('ticket-toggle-status-btn');
-                toggleBtn.textContent = activeTicketStatus === 'open' ? 'Закрыть тикет' : 'Открыть тикет';
+                toggleBtn.textContent = activeTicketStatus === 'open' ? 'Закрыть и стереть чат' : 'Открыть тикет';
 
                 if (!data.messages || data.messages.length === 0) {
-                    bodyEl.innerHTML = '<div style="color:var(--text-muted);">Сообщений пока нет.</div>';
+                    bodyEl.innerHTML = '<div style="color:var(--text-muted);">Переписка пуста или очищена при закрытии заявки.</div>';
                     return;
                 }
 
@@ -2397,6 +2845,7 @@ HTML_TEMPLATE = """
                 });
                 bodyEl.appendChild(thread);
                 bodyEl.scrollTop = bodyEl.scrollHeight;
+                checkUserStatusRealtime();
             } catch (e) {
                 bodyEl.innerHTML = '<div style="color:#fca5a5;">Ошибка сети при загрузке тикета.</div>';
             }
@@ -2425,6 +2874,7 @@ HTML_TEMPLATE = """
                 openTicketDetail(activeTicketId);
                 if (myCurrentStatus === 'admin') loadAdminTickets();
                 loadMyTickets();
+                checkUserStatusRealtime();
             }
         }
 
@@ -2437,10 +2887,11 @@ HTML_TEMPLATE = """
                 body: JSON.stringify({ status: nextStatus })
             });
             if (res.ok) {
-                showToast(nextStatus === 'closed' ? 'Тикет закрыт' : 'Тикет открыт');
+                showToast(nextStatus === 'closed' ? 'Заявка закрыта, чат очищен' : 'Тикет открыт');
                 openTicketDetail(activeTicketId);
                 if (myCurrentStatus === 'admin') loadAdminTickets();
                 loadMyTickets();
+                checkUserStatusRealtime();
             }
         }
 
@@ -2457,11 +2908,16 @@ HTML_TEMPLATE = """
             if (res.ok) {
                 input.value = '';
                 loadMyTickets();
+                checkUserStatusRealtime();
                 showToast('Обращение отправлено');
             }
         }
 
         function checkFilePermissionAndOpen() {
+            if (myCurrentStatus === 'banned') {
+                alert('Доступ заблокирован.');
+                return;
+            }
             if (myCurrentStatus === 'free' || myCurrentStatus === 'guest') {
                 toggleVipModal(true);
                 return;
@@ -2874,8 +3330,3 @@ HTML_TEMPLATE = """
     </script>
 </body>
 </html>
-"""
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
