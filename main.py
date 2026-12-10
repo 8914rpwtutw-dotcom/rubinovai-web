@@ -111,10 +111,12 @@ def init_db():
                         id TEXT PRIMARY KEY,
                         user_email TEXT NOT NULL,
                         name TEXT NOT NULL,
+                        pinned BOOLEAN DEFAULT FALSE,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                     )
                 """)
-                cursor.execute("CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_email, updated_at DESC)")
+                cursor.execute("ALTER TABLE chats ADD COLUMN IF NOT EXISTS pinned BOOLEAN DEFAULT FALSE")
+                cursor.execute("CREATE INDEX IF NOT EXISTS idx_chats_user ON chats(user_email, pinned DESC, updated_at DESC)")
 
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS chat_messages (
@@ -203,9 +205,10 @@ def get_user_status(email: Optional[str]) -> str:
 
 BASE_SYSTEM_INSTRUCTION = (
     "Ты Rubinov AI — быстрый, точный и лаконичный ассистент. "
-    "По умолчанию отвечай кратко и по существу (2–5 предложений или короткий список), без воды и без цветных рамок/подложек. "
-    "Пиши обычный чистый текст (при необходимости допустимо обычное жирное выделение **текст**). "
-    "Развёрнуто и подробно расписывай только тогда, когда пользователь сам просит детали, объяснение или делает акцент на теме. "
+    "По умолчанию отвечай кратко и по существу (2–5 предложений или короткий список), без воды. "
+    "Не используй цветные теги без запроса пользователя. "
+    "Если пользователь просит выделить цветом («цветами», «выдели цветом», «раскрась»), используй теги "
+    "[green:текст], [blue:текст], [purple:текст], [gold:текст] — они окрашивают сам текст без рамок и плашек. "
     "Если пользователь спросил «Какая погода?» без указания города — просто спроси, какой город его интересует. "
     "Если спросил «Какой курс валют?» без указания валюты — просто спроси, какая именно валюта и к какой валюте его интересует. "
     "Не вставляй таблицы без необходимости — используй таблицу только когда она реально помогает сравнить данные или цифры."
@@ -605,18 +608,18 @@ def get_user_chats(request: Request):
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
-                "SELECT id, name FROM chats WHERE user_email = %s ORDER BY updated_at DESC LIMIT 10",
+                "SELECT id, name, pinned FROM chats WHERE user_email = %s ORDER BY pinned DESC, updated_at DESC LIMIT 10",
                 (clean_email,),
             )
             chat_rows = cursor.fetchall()
             result = []
-            for cid, cname in chat_rows:
+            for cid, cname, pinned in chat_rows:
                 cursor.execute(
                     "SELECT role, text, file_name FROM chat_messages WHERE chat_id = %s ORDER BY id ASC LIMIT 60",
                     (cid,),
                 )
                 msgs = [{"role": m[0], "text": m[1], "file_name": m[2]} for m in cursor.fetchall()]
-                result.append({"id": cid, "name": cname, "messages": msgs})
+                result.append({"id": cid, "name": cname, "pinned": bool(pinned), "messages": msgs})
 
     return {"authenticated": True, "chats": result}
 
@@ -629,18 +632,36 @@ async def create_user_chat(request: Request):
     body = await request.json()
     chat_id = str(body.get("id") or int(time.time() * 1000))
     name = (body.get("name") or "Новый диалог")[:60]
+    pinned = bool(body.get("pinned", False))
 
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO chats (id, user_email, name, updated_at)
-                VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
-                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, updated_at = CURRENT_TIMESTAMP
+                INSERT INTO chats (id, user_email, name, pinned, updated_at)
+                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, pinned = EXCLUDED.pinned, updated_at = CURRENT_TIMESTAMP
                 """,
-                (chat_id, user_email.lower(), name),
+                (chat_id, user_email.lower(), name, pinned),
             )
     return {"success": True, "id": chat_id}
+
+
+@app.post("/api/chats/{chat_id}/pin")
+async def pin_user_chat(chat_id: str, request: Request):
+    user_email = request.session.get("user_email")
+    if not user_email:
+        return {"success": True, "local": True}
+    body = await request.json()
+    pinned = bool(body.get("pinned", False))
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "UPDATE chats SET pinned = %s WHERE id = %s AND user_email = %s",
+                (pinned, chat_id, user_email.lower()),
+            )
+    return {"success": True, "pinned": pinned}
 
 
 @app.delete("/api/chats/{chat_id}")
@@ -969,13 +990,21 @@ HTML_TEMPLATE = """
         #chats-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; }
         .chat-item {
             background: rgba(255, 255, 255, 0.015); border: 1px solid var(--border-color);
-            border-radius: 10px; padding: 10px 11px; font-size: 12px; color: #cbd5e1;
-            display: flex; justify-content: space-between; align-items: center; cursor: pointer; transition: all 0.2s;
+            border-radius: 10px; padding: 9px 10px; font-size: 12px; color: #cbd5e1;
+            display: flex; justify-content: space-between; align-items: center; gap: 6px; cursor: pointer; transition: all 0.2s;
         }
-        .chat-item.active { background: rgba(255, 255, 255, 0.07); border-color: rgba(255, 255, 255, 0.2); color: #ffffff; }
+        .chat-item.pinned { border-color: rgba(244, 63, 94, 0.32); background: rgba(244, 63, 94, 0.05); }
+        .chat-item.active { background: rgba(255, 255, 255, 0.07); border-color: rgba(255, 255, 255, 0.22); color: #ffffff; }
         .chat-item:hover { background: rgba(255, 255, 255, 0.05); color: #ffffff; }
-        .chat-item .close-btn { color: var(--text-muted); font-size: 15px; cursor: pointer; border-radius: 5px; width: 22px; height: 22px; display: flex; align-items: center; justify-content: center; }
-        .chat-item .close-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.1); }
+        .chat-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+        .chat-item-actions { display: flex; align-items: center; gap: 3px; flex-shrink: 0; }
+        .chat-icon-btn {
+            color: var(--text-muted); font-size: 12px; cursor: pointer; border-radius: 5px;
+            width: 22px; height: 22px; display: flex; align-items: center; justify-content: center;
+            background: transparent; border: none;
+        }
+        .chat-icon-btn:hover { color: #fff; background: rgba(255, 255, 255, 0.1); }
+        .chat-icon-btn.pinned-active { color: #fda4af; }
 
         .sidebar-footer { font-size: 11px; color: var(--text-muted); display: flex; flex-direction: column; gap: 7px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-color); }
         .user-profile-card { background: rgba(255,255,255,0.03); border: 1px solid var(--border-color); border-radius: 11px; padding: 9px 10px; }
@@ -1145,6 +1174,12 @@ HTML_TEMPLATE = """
         .msg-bot code { background: rgba(255, 255, 255, 0.08); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #e2e8f0; }
         .msg-bot pre { background: #040509; padding: 13px; border-radius: 12px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.1); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #e2e8f0; }
+
+        /* Цвет текста без рамок и плашек */
+        .txt-green { color: #4ade80; font-weight: 600; }
+        .txt-blue { color: #60a5fa; font-weight: 600; }
+        .txt-purple { color: #c084fc; font-weight: 600; }
+        .txt-gold { color: #fbbf24; font-weight: 600; }
 
         .table-wrap { width: 100%; overflow-x: auto; margin: 10px 0; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.1); }
         .msg-bot table {
@@ -1356,7 +1391,7 @@ HTML_TEMPLATE = """
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v3.5</span>
+                <span style="font-size:10px; opacity:0.65;">v3.7</span>
             </div>
         </div>
     </div>
@@ -1407,9 +1442,9 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v36') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v36') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v36') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v37') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v37') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v37') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -1431,9 +1466,17 @@ HTML_TEMPLATE = """
             setTimeout(() => container.classList.remove('active'), 2200);
         }
 
+        function sortChatsList() {
+            chats.sort((a, b) => {
+                const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+                if (pinDiff !== 0) return pinDiff;
+                return Number(b.id || 0) - Number(a.id || 0);
+            });
+        }
+
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v36', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v37', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
@@ -1453,7 +1496,16 @@ HTML_TEMPLATE = """
             }
         }
 
-        function formatPlainText(rawText) {
+        function applyTextColors(rawText) {
+            if (!rawText) return '';
+            return rawText
+                .replace(/\[green:([\s\S]*?)\]/gi, '<span class="txt-green">$1</span>')
+                .replace(/\[blue:([\s\S]*?)\]/gi, '<span class="txt-blue">$1</span>')
+                .replace(/\[purple:([\s\S]*?)\]/gi, '<span class="txt-purple">$1</span>')
+                .replace(/\[gold:([\s\S]*?)\]/gi, '<span class="txt-gold">$1</span>');
+        }
+
+        function stripColorTagsForStream(rawText) {
             if (!rawText) return '';
             return rawText.replace(/\[(green|blue|purple|gold):([\s\S]*?)\]/gi, '$2');
         }
@@ -1474,7 +1526,8 @@ HTML_TEMPLATE = """
                 if (!res.ok) return;
                 const data = await res.json();
                 if (data.authenticated && Array.isArray(data.chats) && data.chats.length > 0) {
-                    chats = data.chats;
+                    chats = data.chats.map(c => ({ ...c, pinned: Boolean(c.pinned) }));
+                    sortChatsList();
                     if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
                         currentChatId = chats[0].id;
                     }
@@ -1508,18 +1561,33 @@ HTML_TEMPLATE = """
         syncChatsFromServer();
 
         if (chats.length === 0) {
-            const initialChat = { id: Date.now().toString(), name: 'Новый диалог 1', messages: [] };
+            const initialChat = { id: Date.now().toString(), name: 'Новый диалог 1', pinned: false, messages: [] };
             chats.push(initialChat);
             currentChatId = initialChat.id;
             saveState();
         } else if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
+            sortChatsList();
             currentChatId = chats[0].id;
         }
 
         function saveState() {
-            localStorage.setItem('rubinov_chats_v36', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v36', currentChatId);
+            sortChatsList();
+            localStorage.setItem('rubinov_chats_v37', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v37', currentChatId);
             renderChats();
+        }
+
+        function togglePinChat(id) {
+            const target = chats.find(c => c.id === id);
+            if (!target) return;
+            target.pinned = !target.pinned;
+            saveState();
+            showToast(target.pinned ? 'Чат закреплён' : 'Чат откреплён');
+            fetch(`/api/chats/${id}/pin`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ pinned: target.pinned })
+            }).catch(() => {});
         }
 
         function stopActiveAnimations() {
@@ -1725,24 +1793,29 @@ HTML_TEMPLATE = """
         }
 
         function renderChats() {
+            sortChatsList();
             const list = document.getElementById('chats-list');
             list.innerHTML = '';
             document.getElementById('chat-count').textContent = chats.length;
 
             chats.forEach(chat => {
                 const item = document.createElement('div');
-                item.className = `chat-item ${chat.id === currentChatId ? 'active' : ''}`;
+                item.className = `chat-item ${chat.id === currentChatId ? 'active' : ''} ${chat.pinned ? 'pinned' : ''}`;
                 item.onclick = () => switchChat(chat.id);
+                const pinTitle = chat.pinned ? 'Открепить чат' : 'Закрепить чат';
                 item.innerHTML = `
-                    <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:170px;">${escapeHtml(chat.name)}</span>
-                    ${chats.length > 1 ? `<span class="close-btn" onclick="event.stopPropagation(); deleteChat('${chat.id}')">×</span>` : ''}
+                    <span class="chat-item-title">${chat.pinned ? '📌 ' : ''}${escapeHtml(chat.name)}</span>
+                    <div class="chat-item-actions">
+                        <button type="button" class="chat-icon-btn ${chat.pinned ? 'pinned-active' : ''}" title="${pinTitle}" onclick="event.stopPropagation(); togglePinChat('${chat.id}')">📌</button>
+                        ${chats.length > 1 ? `<button type="button" class="chat-icon-btn" title="Удалить чат" onclick="event.stopPropagation(); deleteChat('${chat.id}')">×</button>` : ''}
+                    </div>
                 `;
                 list.appendChild(item);
             });
 
             const active = chats.find(c => c.id === currentChatId);
             if (active) {
-                document.getElementById('current-chat-title').textContent = active.name;
+                document.getElementById('current-chat-title').textContent = (active.pinned ? '📌 ' : '') + active.name;
                 renderMessages(active.messages);
             }
         }
@@ -1765,7 +1838,7 @@ HTML_TEMPLATE = """
             stopActiveAnimations();
             const newId = Date.now().toString();
             const newName = `Новый диалог ${chats.length + 1}`;
-            const newChat = { id: newId, name: newName, messages: [] };
+            const newChat = { id: newId, name: newName, pinned: false, messages: [] };
             chats.unshift(newChat);
             currentChatId = newId;
             setGeneratingState(false);
@@ -1775,7 +1848,7 @@ HTML_TEMPLATE = """
             fetch('/api/chats/create', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: newId, name: newName })
+                body: JSON.stringify({ id: newId, name: newName, pinned: false })
             }).catch(() => {});
         }
 
@@ -1815,7 +1888,7 @@ HTML_TEMPLATE = """
         }
 
         function renderMarkdownInto(bubble, text) {
-            bubble.innerHTML = marked.parse(formatPlainText(text || ''));
+            bubble.innerHTML = marked.parse(applyTextColors(text || ''));
             wrapTables(bubble);
             enhanceCodeBlocks(bubble);
         }
@@ -1831,7 +1904,7 @@ HTML_TEMPLATE = """
                     <div class="hero-banner">
                         <div class="hero-badge">✦ RUBINOV AI</div>
                         <h1>Чем помочь?</h1>
-                        <p>По умолчанию отвечаю кратко и по делу. Если нужно подробнее — просто уточни или попроси разобрать детальнее.</p>
+                        <p>По умолчанию отвечаю кратко и по делу. Если нужно подробнее или выделить цветом — просто напиши.</p>
                     </div>
                     <div class="quick-prompts-grid">
                         <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Какая погода?')">
@@ -1909,8 +1982,8 @@ HTML_TEMPLATE = """
                 elapsedSec: elapsedSec
             };
             activeChat.messages.push(msgObj);
-            localStorage.setItem('rubinov_chats_v36', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v36', currentChatId);
+            localStorage.setItem('rubinov_chats_v37', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v37', currentChatId);
 
             renderMessages(activeChat.messages);
 
@@ -1918,7 +1991,7 @@ HTML_TEMPLATE = """
             const targetBubble = botBubbles[botBubbles.length - 1];
             if (!targetBubble) return;
 
-            const plain = formatPlainText(fullText || '');
+            const plain = stripColorTagsForStream(fullText || '');
             if (!plain || plain.includes('<img ')) {
                 renderMarkdownInto(targetBubble, fullText);
                 return;
