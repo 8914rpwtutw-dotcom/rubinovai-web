@@ -1154,6 +1154,163 @@ HTML_TEMPLATE = """
         .badge-open, .badge-pending { background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
         .badge-closed, .badge-replied { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
 
+        /* Выдвижное окно справа (Right Drawer) в стиле боковой панели */
+        #drawer-pill-btn {
+            position: fixed;
+            right: 18px;
+            bottom: 86px;
+            z-index: 65;
+            background: rgba(12, 16, 28, 0.96);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            color: #f8fafc;
+            padding: 9px 14px;
+            border-radius: 14px;
+            font-size: 12px;
+            font-weight: 700;
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            cursor: pointer;
+            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+            backdrop-filter: blur(16px);
+            transition: transform 0.2s, border-color 0.2s, background 0.2s;
+        }
+        #drawer-pill-btn:hover {
+            transform: translateY(-2px);
+            border-color: rgba(244, 63, 94, 0.45);
+            background: rgba(18, 23, 38, 0.98);
+        }
+        #drawer-pill-btn.hidden-pill {
+            opacity: 0;
+            pointer-events: none;
+            transform: translateY(8px);
+        }
+        .pill-online-dot {
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #22c55e;
+            box-shadow: 0 0 8px rgba(34, 197, 94, 0.8);
+        }
+
+        #right-drawer {
+            position: fixed;
+            top: 0;
+            right: 0;
+            width: 400px;
+            max-width: 100vw;
+            height: 100dvh;
+            background: rgba(8, 11, 19, 0.98);
+            backdrop-filter: blur(24px);
+            border-left: 1px solid var(--border-color);
+            box-shadow: -20px 0 60px rgba(0, 0, 0, 0.72);
+            z-index: 85;
+            display: flex;
+            flex-direction: column;
+            transform: translateX(100%);
+            transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+        }
+        #right-drawer.open {
+            transform: translateX(0);
+        }
+
+        .drawer-top {
+            padding: 12px 14px;
+            border-bottom: 1px solid var(--border-color);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            background: rgba(11, 15, 26, 0.96);
+        }
+        .drawer-tabs {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .drawer-tab {
+            background: rgba(255, 255, 255, 0.04);
+            border: 1px solid var(--border-color);
+            color: var(--text-muted);
+            padding: 6px 11px;
+            border-radius: 9px;
+            font-size: 11.5px;
+            font-weight: 700;
+            cursor: pointer;
+            transition: all 0.18s;
+        }
+        .drawer-tab.active {
+            background: var(--accent-gradient);
+            color: #fff;
+            border-color: transparent;
+        }
+        .drawer-close-btn {
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid var(--border-color);
+            color: #cbd5e1;
+            width: 30px;
+            height: 30px;
+            border-radius: 9px;
+            cursor: pointer;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 14px;
+        }
+        .drawer-close-btn:hover {
+            background: rgba(255, 255, 255, 0.12);
+            color: #fff;
+        }
+
+        .drawer-subbar {
+            padding: 8px 14px;
+            border-bottom: 1px solid var(--border-color);
+            background: rgba(244, 63, 94, 0.06);
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            font-size: 11.5px;
+            color: #e2e8f0;
+        }
+
+        .drawer-body {
+            flex: 1;
+            overflow-y: auto;
+            padding: 12px 14px;
+            display: flex;
+            flex-direction: column;
+            gap: 10px;
+        }
+
+        .drawer-msg-card {
+            background: rgba(255, 255, 255, 0.03);
+            border: 1px solid var(--border-color);
+            border-radius: 12px;
+            padding: 9px 11px;
+            font-size: 12.5px;
+            line-height: 1.45;
+        }
+        .drawer-msg-card.user {
+            background: rgba(244, 63, 94, 0.12);
+            border-color: rgba(244, 63, 94, 0.25);
+        }
+        .drawer-msg-role {
+            font-size: 10.5px;
+            font-weight: 700;
+            color: var(--text-muted);
+            margin-bottom: 3px;
+        }
+
+        .drawer-footer {
+            padding: 10px 14px 14px 14px;
+            border-top: 1px solid var(--border-color);
+            background: rgba(10, 14, 24, 0.96);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
         #admin-modal, #user-support-modal, #vip-modal, #ticket-detail-modal, #toast-container {
             display: none; position: fixed; inset: 0;
             background: rgba(1, 2, 4, 0.85); backdrop-filter: blur(10px); z-index: 100;
@@ -1306,7 +1463,6 @@ HTML_TEMPLATE = """
         .msg-bot pre { background: #040509; padding: 13px; border-radius: 12px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.1); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #e2e8f0; }
 
-        /* Цвет текста без рамок и плашек */
         .txt-green { color: #4ade80; font-weight: 600; }
         .txt-blue { color: #60a5fa; font-weight: 600; }
         .txt-purple { color: #c084fc; font-weight: 600; }
@@ -1410,12 +1566,44 @@ HTML_TEMPLATE = """
             .btn-action { min-width: 78px; padding: 9px 12px; font-size: 12px; }
             .msg-user { max-width: 92%; font-size: 13px; }
             .msg-bot { max-width: 100%; padding: 13px 14px; font-size: 13px; }
+            #drawer-pill-btn { right: 12px; bottom: 132px; padding: 8px 12px; font-size: 11.5px; }
         }
     </style>
 </head>
 <body>
     <div id="sidebar-overlay" onclick="toggleSidebar()"></div>
     <div id="toast-container"><div class="toast" id="toast-msg">Готово</div></div>
+
+    <!-- Кнопка открытия выдвижного окна справа -->
+    <button type="button" id="drawer-pill-btn" onclick="toggleRightDrawer(true)">
+        <span class="pill-online-dot"></span>
+        <span>Панель • Чат и тикеты</span>
+    </button>
+
+    <!-- Выдвижное окно справа (Right Drawer) -->
+    <aside id="right-drawer">
+        <div class="drawer-top">
+            <div class="drawer-tabs">
+                <button type="button" class="drawer-tab active" id="dtab-chat" onclick="switchDrawerTab('chat')">💬 Чат</button>
+                <button type="button" class="drawer-tab" id="dtab-tickets" onclick="switchDrawerTab('tickets')">🎫 Тикеты</button>
+            </div>
+            <button type="button" class="drawer-close-btn" title="Скрыть панель" onclick="toggleRightDrawer(false)">→</button>
+        </div>
+
+        <div class="drawer-subbar">
+            <span id="drawer-status-line">Быстрый доступ к чату и тикетам</span>
+            <button type="button" class="filter-btn" id="drawer-back-btn" style="display:none; padding:3px 8px; font-size:10.5px;" onclick="drawerBackToTickets()">← К списку</button>
+        </div>
+
+        <div class="drawer-body" id="drawer-body"></div>
+
+        <div class="drawer-footer" id="drawer-footer">
+            <form onsubmit="handleDrawerSubmit(event)" style="display:flex; gap:7px; align-items:center;">
+                <input type="text" id="drawer-input" placeholder="Написать сообщение..." style="flex:1; background:rgba(255,255,255,0.04); border:1px solid var(--border-color); color:#fff; padding:9px 11px; border-radius:10px; font-size:12.5px; outline:none;" />
+                <button type="submit" class="btn-action" id="drawer-send-btn" style="min-width:74px; padding:9px 12px; font-size:12px;">Ок</button>
+            </form>
+        </div>
+    </aside>
 
     <div id="vip-modal" onclick="if(event.target.id==='vip-modal') toggleVipModal(false)">
         <div class="soon-modal-box" onclick="event.stopPropagation()">
@@ -1542,7 +1730,7 @@ HTML_TEMPLATE = """
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v3.9</span>
+                <span style="font-size:10px; opacity:0.65;">v4.0</span>
             </div>
         </div>
     </div>
@@ -1556,6 +1744,7 @@ HTML_TEMPLATE = """
                 <h3 id="current-chat-title">Новый диалог</h3>
             </div>
             <div class="header-right">
+                <button type="button" class="filter-btn" onclick="toggleRightDrawer(true)">☰ Окно</button>
                 <span class="model-pill" id="active-model-badge">Gemini 2.5</span>
             </div>
         </div>
@@ -1593,9 +1782,9 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v39') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v39') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v39') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v40') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v40') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v40') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -1609,6 +1798,8 @@ HTML_TEMPLATE = """
         let statusDataCache = { requests_used: 0, daily_limit: 50, bonus_requests: 0 };
         let activeTicketId = null;
         let activeTicketStatus = 'open';
+        let drawerTab = 'chat';
+        let drawerSelectedTicketId = null;
 
         const SUPER_ADMIN_EMAIL = "8914rpwtutw@gmail.com".toLowerCase();
 
@@ -1617,6 +1808,193 @@ HTML_TEMPLATE = """
             document.getElementById('toast-msg').textContent = text;
             container.classList.add('active');
             setTimeout(() => container.classList.remove('active'), 2200);
+        }
+
+        function toggleRightDrawer(open) {
+            const drawer = document.getElementById('right-drawer');
+            const pill = document.getElementById('drawer-pill-btn');
+            drawer.classList.toggle('open', open);
+            pill.classList.toggle('hidden-pill', open);
+            if (open) {
+                renderDrawerContent();
+            }
+        }
+
+        function switchDrawerTab(tab) {
+            drawerTab = tab;
+            drawerSelectedTicketId = null;
+            document.getElementById('dtab-chat').classList.toggle('active', tab === 'chat');
+            document.getElementById('dtab-tickets').classList.toggle('active', tab === 'tickets');
+            document.getElementById('drawer-back-btn').style.display = 'none';
+            renderDrawerContent();
+        }
+
+        function drawerBackToTickets() {
+            drawerSelectedTicketId = null;
+            document.getElementById('drawer-back-btn').style.display = 'none';
+            renderDrawerContent();
+        }
+
+        async function renderDrawerContent() {
+            const bodyEl = document.getElementById('drawer-body');
+            const statusLine = document.getElementById('drawer-status-line');
+            const inputEl = document.getElementById('drawer-input');
+            const sendBtn = document.getElementById('drawer-send-btn');
+
+            if (drawerTab === 'chat') {
+                const activeChat = chats.find(c => c.id === currentChatId);
+                statusLine.textContent = `Чат: ${sanitizeChatName(activeChat ? activeChat.name : 'Новый диалог')}`;
+                inputEl.placeholder = 'Быстрый вопрос в чат...';
+                sendBtn.textContent = 'Спросить';
+
+                const msgs = (activeChat && activeChat.messages) ? activeChat.messages.slice(-12) : [];
+                if (msgs.length === 0) {
+                    bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; padding:24px 8px;">Сообщений пока нет. Напишите ниже, чтобы начать диалог.</div>';
+                    return;
+                }
+                bodyEl.innerHTML = msgs.map(m => `
+                    <div class="drawer-msg-card ${m.role === 'user' ? 'user' : ''}">
+                        <div class="drawer-msg-role">${m.role === 'user' ? 'Вы' : 'Rubinov AI'}</div>
+                        <div>${escapeHtml(stripColorTagsForStream(m.text || '')).slice(0, 500)}</div>
+                    </div>
+                `).join('');
+                bodyEl.scrollTop = bodyEl.scrollHeight;
+                return;
+            }
+
+            if (!windowCurrentUserEmail) {
+                statusLine.textContent = 'Требуется вход через Google';
+                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; padding:12px;">Войдите через Google, чтобы просматривать и создавать тикеты.</div>';
+                return;
+            }
+
+            if (drawerSelectedTicketId) {
+                document.getElementById('drawer-back-btn').style.display = 'inline-block';
+                statusLine.textContent = `Тикет #${drawerSelectedTicketId}`;
+                inputEl.placeholder = 'Написать ответ в тикет...';
+                sendBtn.textContent = 'Ответить';
+                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px;">Загрузка переписки...</div>';
+
+                try {
+                    const res = await fetch(`/api/tickets/${drawerSelectedTicketId}`);
+                    if (!res.ok) {
+                        bodyEl.innerHTML = '<div style="color:#fca5a5; font-size:12px;">Не удалось загрузить тикет.</div>';
+                        return;
+                    }
+                    const data = await res.json();
+                    const st = data.ticket.status || 'open';
+                    const topHtml = `
+                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
+                            <span class="status-badge badge-${st}">${st}</span>
+                            <button type="button" class="filter-btn" style="padding:4px 8px; font-size:10.5px;" onclick="drawerToggleTicketStatus(${drawerSelectedTicketId}, '${st}')">${st === 'open' ? 'Закрыть' : 'Открыть'}</button>
+                        </div>
+                    `;
+                    const msgsHtml = (data.messages || []).map(m => `
+                        <div class="ticket-bubble ${m.sender_role === 'admin' ? 'admin-msg' : ''}">
+                            <div class="ticket-bubble-meta">
+                                <span><b>${escapeHtml(m.sender)}</b></span>
+                                <span>${escapeHtml((m.created_at || '').slice(0, 16))}</span>
+                            </div>
+                            <div>${escapeHtml(m.message)}</div>
+                        </div>
+                    `).join('');
+                    bodyEl.innerHTML = topHtml + `<div class="ticket-thread">${msgsHtml || '<div style="color:var(--text-muted);">Сообщений нет</div>'}</div>`;
+                    bodyEl.scrollTop = bodyEl.scrollHeight;
+                } catch (e) {
+                    bodyEl.innerHTML = '<div style="color:#fca5a5; font-size:12px;">Ошибка сети.</div>';
+                }
+                return;
+            }
+
+            statusLine.textContent = myCurrentStatus === 'admin' ? 'Все тикеты (Админ)' : 'Мои тикеты';
+            inputEl.placeholder = 'Новый тикет: опишите вопрос...';
+            sendBtn.textContent = 'Создать';
+            bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px;">Загрузка тикетов...</div>';
+
+            try {
+                const endpoint = myCurrentStatus === 'admin' ? '/api/admin/tickets' : '/api/tickets/my';
+                const res = await fetch(endpoint);
+                const data = await res.json();
+                const list = data.tickets || [];
+                if (list.length === 0) {
+                    bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; padding:12px;">Тикетов пока нет. Напишите текст ниже, чтобы создать обращение.</div>';
+                    return;
+                }
+                bodyEl.innerHTML = list.map(t => `
+                    <div class="ticket-card" style="margin-bottom:0;" onclick="drawerOpenTicket(${t.id})">
+                        <div class="ticket-header">
+                            <span><b>#${t.id}</b>${t.user_email ? ' • ' + escapeHtml(t.user_email) : ''}</span>
+                            <span class="status-badge badge-${t.status}">${t.status}</span>
+                        </div>
+                        <div class="ticket-msg">${escapeHtml(t.message)}</div>
+                    </div>
+                `).join('');
+            } catch (e) {
+                bodyEl.innerHTML = '<div style="color:#fca5a5; font-size:12px;">Ошибка загрузки тикетов.</div>';
+            }
+        }
+
+        function drawerOpenTicket(ticketId) {
+            drawerSelectedTicketId = ticketId;
+            document.getElementById('drawer-back-btn').style.display = 'inline-block';
+            renderDrawerContent();
+        }
+
+        async function drawerToggleTicketStatus(ticketId, currentSt) {
+            const nextSt = currentSt === 'open' ? 'closed' : 'open';
+            const res = await fetch(`/api/tickets/${ticketId}/reply`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: nextSt })
+            });
+            if (res.ok) {
+                showToast(nextSt === 'closed' ? 'Тикет закрыт' : 'Тикет открыт');
+                renderDrawerContent();
+            }
+        }
+
+        async function handleDrawerSubmit(e) {
+            e.preventDefault();
+            const input = document.getElementById('drawer-input');
+            const text = input.value.trim();
+            if (!text) return;
+
+            if (drawerTab === 'chat') {
+                input.value = '';
+                document.getElementById('prompt-input').value = text;
+                handleActionButton();
+                setTimeout(() => renderDrawerContent(), 400);
+                return;
+            }
+
+            if (!windowCurrentUserEmail) {
+                alert('Войдите через Google.');
+                return;
+            }
+
+            if (drawerSelectedTicketId) {
+                const res = await fetch(`/api/tickets/${drawerSelectedTicketId}/reply`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message: text })
+                });
+                if (res.ok) {
+                    input.value = '';
+                    showToast('Ответ отправлен');
+                    renderDrawerContent();
+                }
+            } else {
+                const res = await fetch('/api/tickets/create', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message: text })
+                });
+                if (res.ok) {
+                    input.value = '';
+                    showToast('Тикет создан');
+                    renderDrawerContent();
+                }
+            }
         }
 
         function sanitizeChatName(name) {
@@ -1652,7 +2030,7 @@ HTML_TEMPLATE = """
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v39', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v40', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
@@ -1728,8 +2106,8 @@ HTML_TEMPLATE = """
                         if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
                             currentChatId = chats[0].id;
                         }
-                        localStorage.setItem('rubinov_chats_v39', JSON.stringify(chats));
-                        localStorage.setItem('rubinov_active_chat_v39', currentChatId);
+                        localStorage.setItem('rubinov_chats_v40', JSON.stringify(chats));
+                        localStorage.setItem('rubinov_active_chat_v40', currentChatId);
                         renderChats();
                     }
                 }
@@ -1774,8 +2152,8 @@ HTML_TEMPLATE = """
 
         function saveState() {
             sortChatsList();
-            localStorage.setItem('rubinov_chats_v39', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v39', currentChatId);
+            localStorage.setItem('rubinov_chats_v40', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v40', currentChatId);
             renderChats();
         }
 
@@ -2284,8 +2662,8 @@ HTML_TEMPLATE = """
                 elapsedSec: elapsedSec
             };
             activeChat.messages.push(msgObj);
-            localStorage.setItem('rubinov_chats_v39', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v39', currentChatId);
+            localStorage.setItem('rubinov_chats_v40', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v40', currentChatId);
 
             renderMessages(activeChat.messages);
 
