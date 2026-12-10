@@ -792,6 +792,101 @@ def get_my_tickets(request: Request):
     return {"tickets": [{"id": r[0], "message": r[1], "status": r[2], "created_at": str(r[3])} for r in rows]}
 
 
+@app.get("/api/tickets/{ticket_id}")
+def get_ticket_detail(ticket_id: int, request: Request):
+    user_email = (request.session.get("user_email") or "").lower().strip()
+    if not user_email:
+        raise HTTPException(status_code=401, detail="Войдите через Google.")
+    is_admin = get_user_status(user_email) == "admin"
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT id, user_email, message, status, created_at FROM tickets WHERE id = %s",
+                (ticket_id,),
+            )
+            t_row = cursor.fetchone()
+            if not t_row:
+                raise HTTPException(status_code=404, detail="Тикет не найден.")
+            if not is_admin and t_row[1].lower() != user_email:
+                raise HTTPException(status_code=403, detail="Доступ запрещён.")
+
+            cursor.execute(
+                "SELECT id, sender, sender_role, message, created_at FROM ticket_messages WHERE ticket_id = %s ORDER BY id ASC",
+                (ticket_id,),
+            )
+            msgs = [
+                {
+                    "id": m[0],
+                    "sender": m[1],
+                    "sender_role": m[2],
+                    "message": m[3],
+                    "created_at": str(m[4]),
+                }
+                for m in cursor.fetchall()
+            ]
+            if not msgs and t_row[2]:
+                msgs.append({
+                    "id": 0,
+                    "sender": t_row[1],
+                    "sender_role": "user",
+                    "message": t_row[2],
+                    "created_at": str(t_row[3]),
+                })
+
+    return {
+        "ticket": {
+            "id": t_row[0],
+            "user_email": t_row[1],
+            "message": t_row[2],
+            "status": t_row[3],
+            "created_at": str(t_row[4]),
+        },
+        "messages": msgs,
+    }
+
+
+@app.post("/api/tickets/{ticket_id}/reply")
+async def reply_ticket(ticket_id: int, request: Request):
+    user_email = (request.session.get("user_email") or "").lower().strip()
+    if not user_email:
+        raise HTTPException(status_code=401, detail="Войдите через Google.")
+    role = get_user_status(user_email)
+    is_admin = role == "admin"
+
+    body = await request.json()
+    message = (body.get("message") or "").strip()
+    new_status = body.get("status")
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("SELECT id, user_email, status FROM tickets WHERE id = %s", (ticket_id,))
+            t_row = cursor.fetchone()
+            if not t_row:
+                raise HTTPException(status_code=404, detail="Тикет не найден.")
+            if not is_admin and t_row[1].lower() != user_email:
+                raise HTTPException(status_code=403, detail="Доступ запрещён.")
+
+            if message:
+                sender_role = "admin" if is_admin else "user"
+                cursor.execute(
+                    "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, %s, %s)",
+                    (ticket_id, user_email, sender_role, message),
+                )
+                cursor.execute(
+                    "UPDATE tickets SET updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                    (ticket_id,),
+                )
+
+            if new_status in ("open", "closed") and (is_admin or new_status == "closed"):
+                cursor.execute(
+                    "UPDATE tickets SET status = %s, updated_at = CURRENT_TIMESTAMP WHERE id = %s",
+                    (new_status, ticket_id),
+                )
+
+    return {"success": True}
+
+
 @app.get("/api/admin/tickets")
 def admin_get_tickets(request: Request):
     if get_user_status(request.session.get("user_email")) != "admin":
@@ -1059,17 +1154,18 @@ HTML_TEMPLATE = """
         .badge-open, .badge-pending { background: rgba(59, 130, 246, 0.2); color: #93c5fd; border: 1px solid rgba(59, 130, 246, 0.4); }
         .badge-closed, .badge-replied { background: rgba(100, 116, 139, 0.2); color: #cbd5e1; }
 
-        #admin-modal, #user-support-modal, #vip-modal, #toast-container {
+        #admin-modal, #user-support-modal, #vip-modal, #ticket-detail-modal, #toast-container {
             display: none; position: fixed; inset: 0;
             background: rgba(1, 2, 4, 0.85); backdrop-filter: blur(10px); z-index: 100;
             align-items: center; justify-content: center; padding: 14px;
         }
+        #ticket-detail-modal { z-index: 120; }
         #toast-container { z-index: 9999; pointer-events: none; justify-content: flex-end; align-items: flex-end; padding: 20px; background: transparent; backdrop-filter: none; }
         .toast {
             background: #0f1420; border: 1px solid var(--border-color); color: #fff; padding: 11px 16px;
             border-radius: 12px; font-size: 12.5px; box-shadow: 0 12px 35px rgba(0,0,0,0.6); pointer-events: auto;
         }
-        #admin-modal.active, #user-support-modal.active, #vip-modal.active, #toast-container.active { display: flex; }
+        #admin-modal.active, #user-support-modal.active, #vip-modal.active, #ticket-detail-modal.active, #toast-container.active { display: flex; }
 
         .admin-box {
             background: #070a12; border: 1px solid var(--border-color); border-radius: 20px;
@@ -1115,9 +1211,18 @@ HTML_TEMPLATE = """
         .ticket-card {
             background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color);
             border-radius: 12px; padding: 12px 14px; margin-bottom: 9px; display: flex; flex-direction: column; gap: 7px;
+            cursor: pointer; transition: all 0.18s;
         }
-        .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); }
+        .ticket-card:hover { background: rgba(255, 255, 255, 0.065); border-color: rgba(255, 255, 255, 0.22); }
+        .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); gap: 8px; }
         .ticket-msg { font-size: 12.5px; color: #f1f5f9; line-height: 1.45; background: rgba(0,0,0,0.28); padding: 8px 10px; border-radius: 8px; }
+        .ticket-thread { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
+        .ticket-bubble {
+            background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color);
+            border-radius: 10px; padding: 9px 12px; font-size: 12.5px; line-height: 1.45;
+        }
+        .ticket-bubble.admin-msg { border-color: rgba(234, 179, 8, 0.35); background: rgba(234, 179, 8, 0.07); }
+        .ticket-bubble-meta { font-size: 10.5px; color: var(--text-muted); margin-bottom: 4px; display: flex; justify-content: space-between; }
 
         #main { flex: 1; display: flex; flex-direction: column; background: transparent; position: relative; height: 100dvh; overflow: hidden; z-index: 1; min-width: 0; }
 
@@ -1323,6 +1428,26 @@ HTML_TEMPLATE = """
         </div>
     </div>
 
+    <div id="ticket-detail-modal" onclick="if(event.target.id==='ticket-detail-modal') closeTicketDetail()">
+        <div class="admin-box" style="max-width:580px; height:76dvh;" onclick="event.stopPropagation()">
+            <div class="admin-header">
+                <h3 id="ticket-detail-title">Тикет</h3>
+                <button type="button" class="admin-close" onclick="closeTicketDetail()">×</button>
+            </div>
+            <div class="admin-content" id="ticket-detail-body">Загрузка...</div>
+            <div style="padding:12px 16px; border-top:1px solid var(--border-color); background:rgba(10,14,23,0.95); display:flex; flex-direction:column; gap:8px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                    <span id="ticket-detail-status-badge" class="status-badge badge-open">open</span>
+                    <button type="button" class="filter-btn" id="ticket-toggle-status-btn" onclick="toggleTicketStatus()">Закрыть тикет</button>
+                </div>
+                <form onsubmit="sendTicketReply(event)" style="display:flex; gap:8px;">
+                    <input type="text" id="ticket-reply-input" placeholder="Написать ответ в тикет..." style="flex:1; background:rgba(0,0,0,0.35); border:1px solid var(--border-color); color:#fff; padding:9px 12px; border-radius:10px; font-size:12.5px; outline:none;" />
+                    <button type="submit" class="btn-action">Ответить</button>
+                </form>
+            </div>
+        </div>
+    </div>
+
     <div id="user-support-modal" onclick="if(event.target.id==='user-support-modal') toggleUserSupportModal(false)">
         <div class="admin-box" style="max-width:540px;" onclick="event.stopPropagation()">
             <div class="admin-header">
@@ -1336,7 +1461,7 @@ HTML_TEMPLATE = """
                     <button type="submit" class="btn-action" style="margin-top: 8px; width: 100%;">Отправить</button>
                 </form>
                 <hr style="border: none; border-top: 1px solid var(--border-color); margin: 14px 0;">
-                <h4 style="font-size: 12.5px; color: #fff; margin-bottom: 8px;">Ваши обращения:</h4>
+                <h4 style="font-size: 12.5px; color: #fff; margin-bottom: 8px;">Ваши обращения (нажмите, чтобы открыть):</h4>
                 <div id="user-tickets-list">Загрузка...</div>
             </div>
         </div>
@@ -1417,7 +1542,7 @@ HTML_TEMPLATE = """
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v3.8</span>
+                <span style="font-size:10px; opacity:0.65;">v3.9</span>
             </div>
         </div>
     </div>
@@ -1468,9 +1593,9 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v38') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v38') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v38') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v39') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v39') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v39') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -1482,6 +1607,8 @@ HTML_TEMPLATE = """
         let myCurrentStatus = 'guest';
         let windowCurrentUserEmail = '';
         let statusDataCache = { requests_used: 0, daily_limit: 50, bonus_requests: 0 };
+        let activeTicketId = null;
+        let activeTicketStatus = 'open';
 
         const SUPER_ADMIN_EMAIL = "8914rpwtutw@gmail.com".toLowerCase();
 
@@ -1525,7 +1652,7 @@ HTML_TEMPLATE = """
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v38', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v39', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
@@ -1569,22 +1696,42 @@ HTML_TEMPLATE = """
             });
         }
 
-        async function syncChatsFromServer() {
+        async function syncChatsFromServer(forceRender = false) {
+            if (isGenerating || streamInterval) return;
+            const promptEl = document.getElementById('prompt-input');
+            if (promptEl && document.activeElement === promptEl && promptEl.value.trim().length > 0) {
+                return;
+            }
             try {
                 const res = await fetch('/api/chats');
                 if (!res.ok) return;
                 const data = await res.json();
                 if (data.authenticated && Array.isArray(data.chats) && data.chats.length > 0) {
-                    chats = data.chats.map(c => ({
+                    const serverNormalized = data.chats.map(c => ({
                         ...c,
                         name: sanitizeChatName(c.name),
                         pinned: Boolean(c.pinned)
                     }));
-                    sortChatsList();
-                    if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
-                        currentChatId = chats[0].id;
+                    const prevSnapshot = JSON.stringify(chats.map(c => ({ id: c.id, name: c.name, pinned: c.pinned, len: (c.messages || []).length })));
+                    const nextSnapshot = JSON.stringify(serverNormalized.map(c => ({ id: c.id, name: c.name, pinned: c.pinned, len: (c.messages || []).length })));
+
+                    if (forceRender || prevSnapshot !== nextSnapshot) {
+                        const localById = new Map(chats.map(c => [c.id, c]));
+                        chats = serverNormalized.map(sc => {
+                            const localChat = localById.get(sc.id);
+                            if (localChat && Array.isArray(localChat.messages) && localChat.messages.length > (sc.messages || []).length) {
+                                return { ...sc, messages: localChat.messages };
+                            }
+                            return sc;
+                        });
+                        sortChatsList();
+                        if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
+                            currentChatId = chats[0].id;
+                        }
+                        localStorage.setItem('rubinov_chats_v39', JSON.stringify(chats));
+                        localStorage.setItem('rubinov_active_chat_v39', currentChatId);
+                        renderChats();
                     }
-                    saveState();
                 }
             } catch (e) {}
         }
@@ -1610,8 +1757,9 @@ HTML_TEMPLATE = """
         }
 
         setInterval(checkUserStatusRealtime, 10000);
+        setInterval(() => syncChatsFromServer(false), 5000);
         checkUserStatusRealtime();
-        syncChatsFromServer();
+        syncChatsFromServer(true);
 
         chats = chats.map(c => ({ ...c, name: sanitizeChatName(c.name), pinned: Boolean(c.pinned) }));
         if (chats.length === 0) {
@@ -1626,8 +1774,8 @@ HTML_TEMPLATE = """
 
         function saveState() {
             sortChatsList();
-            localStorage.setItem('rubinov_chats_v38', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v38', currentChatId);
+            localStorage.setItem('rubinov_chats_v39', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v39', currentChatId);
             renderChats();
         }
 
@@ -1776,6 +1924,7 @@ HTML_TEMPLATE = """
             data.tickets.forEach(t => {
                 const card = document.createElement('div');
                 card.className = 'ticket-card';
+                card.onclick = () => openTicketDetail(t.id);
                 card.innerHTML = `
                     <div class="ticket-header">
                         <span><b>Тикет #${t.id}</b> | ${escapeHtml(t.user_email)}</span>
@@ -1813,12 +1962,108 @@ HTML_TEMPLATE = """
             data.tickets.forEach(t => {
                 const item = document.createElement('div');
                 item.className = 'ticket-card';
+                item.onclick = () => openTicketDetail(t.id);
                 item.innerHTML = `
                     <div class="ticket-header"><span>Тикет #${t.id}</span><span class="status-badge badge-${t.status}">${t.status}</span></div>
                     <div class="ticket-msg">${escapeHtml(t.message)}</div>
                 `;
                 container.appendChild(item);
             });
+        }
+
+        async function openTicketDetail(ticketId) {
+            activeTicketId = ticketId;
+            const modal = document.getElementById('ticket-detail-modal');
+            const bodyEl = document.getElementById('ticket-detail-body');
+            document.getElementById('ticket-detail-title').textContent = `Тикет #${ticketId}`;
+            bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12.5px;">Загрузка переписки...</div>';
+            modal.classList.add('active');
+
+            try {
+                const res = await fetch(`/api/tickets/${ticketId}`);
+                if (!res.ok) {
+                    const err = await res.json().catch(() => ({ detail: 'Не удалось открыть тикет.' }));
+                    bodyEl.innerHTML = `<div style="color:#fca5a5;">${escapeHtml(err.detail)}</div>`;
+                    return;
+                }
+                const data = await res.json();
+                activeTicketStatus = data.ticket.status || 'open';
+                document.getElementById('ticket-detail-title').textContent = `Тикет #${data.ticket.id} — ${data.ticket.user_email}`;
+
+                const badge = document.getElementById('ticket-detail-status-badge');
+                badge.textContent = activeTicketStatus;
+                badge.className = `status-badge badge-${activeTicketStatus}`;
+
+                const toggleBtn = document.getElementById('ticket-toggle-status-btn');
+                toggleBtn.textContent = activeTicketStatus === 'open' ? 'Закрыть тикет' : 'Открыть тикет';
+
+                if (!data.messages || data.messages.length === 0) {
+                    bodyEl.innerHTML = '<div style="color:var(--text-muted);">Сообщений пока нет.</div>';
+                    return;
+                }
+
+                bodyEl.innerHTML = '';
+                const thread = document.createElement('div');
+                thread.className = 'ticket-thread';
+                data.messages.forEach(m => {
+                    const b = document.createElement('div');
+                    b.className = `ticket-bubble ${m.sender_role === 'admin' ? 'admin-msg' : ''}`;
+                    b.innerHTML = `
+                        <div class="ticket-bubble-meta">
+                            <span><b>${escapeHtml(m.sender)}</b> (${m.sender_role === 'admin' ? 'Админ' : 'Пользователь'})</span>
+                            <span>${escapeHtml((m.created_at || '').slice(0, 16))}</span>
+                        </div>
+                        <div>${escapeHtml(m.message)}</div>
+                    `;
+                    thread.appendChild(b);
+                });
+                bodyEl.appendChild(thread);
+                bodyEl.scrollTop = bodyEl.scrollHeight;
+            } catch (e) {
+                bodyEl.innerHTML = '<div style="color:#fca5a5;">Ошибка сети при загрузке тикета.</div>';
+            }
+        }
+
+        function closeTicketDetail() {
+            activeTicketId = null;
+            document.getElementById('ticket-detail-modal').classList.remove('active');
+        }
+
+        async function sendTicketReply(e) {
+            e.preventDefault();
+            if (!activeTicketId) return;
+            const input = document.getElementById('ticket-reply-input');
+            const message = input.value.trim();
+            if (!message) return;
+
+            const res = await fetch(`/api/tickets/${activeTicketId}/reply`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message })
+            });
+            if (res.ok) {
+                input.value = '';
+                showToast('Ответ отправлен');
+                openTicketDetail(activeTicketId);
+                if (myCurrentStatus === 'admin') loadAdminTickets();
+                loadMyTickets();
+            }
+        }
+
+        async function toggleTicketStatus() {
+            if (!activeTicketId) return;
+            const nextStatus = activeTicketStatus === 'open' ? 'closed' : 'open';
+            const res = await fetch(`/api/tickets/${activeTicketId}/reply`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ status: nextStatus })
+            });
+            if (res.ok) {
+                showToast(nextStatus === 'closed' ? 'Тикет закрыт' : 'Тикет открыт');
+                openTicketDetail(activeTicketId);
+                if (myCurrentStatus === 'admin') loadAdminTickets();
+                loadMyTickets();
+            }
         }
 
         async function submitUserTicket(e) {
@@ -2039,8 +2284,8 @@ HTML_TEMPLATE = """
                 elapsedSec: elapsedSec
             };
             activeChat.messages.push(msgObj);
-            localStorage.setItem('rubinov_chats_v38', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v38', currentChatId);
+            localStorage.setItem('rubinov_chats_v39', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v39', currentChatId);
 
             renderMessages(activeChat.messages);
 
