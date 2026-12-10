@@ -12,7 +12,7 @@ from psycopg2 import pool
 import httpx
 from fastapi import FastAPI, HTTPException, File, Form, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from google import genai
@@ -52,6 +52,9 @@ MODEL_MAP = {
     "2.5": "gemini-2.5-flash",
     "3.5": "gemini-3.5-flash-lite",
 }
+
+GENERATED_DIR = "./generated_images"
+os.makedirs(GENERATED_DIR, exist_ok=True)
 
 db_pool: Optional[pool.ThreadedConnectionPool] = None
 
@@ -198,33 +201,15 @@ def get_user_status(email: Optional[str]) -> str:
             return "free"
 
 
-PERSONA_INSTRUCTIONS = {
-    "default": (
-        "Ты Rubinov AI — быстрый, точный и лаконичный ассистент. "
-        "По умолчанию отвечай кратко и по существу (2–5 предложений или короткий список), без воды. "
-        "Развёрнуто и подробно расписывай только тогда, когда пользователь сам просит детали, объяснение или делает акцент на теме. "
-        "Если пользователь спросил «Какая погода?» без указания города — просто спроси, какой город его интересует. "
-        "Если спросил «Какой курс валют?» без указания валюты — просто спроси, какая именно валюта и к какой валюте его интересует. "
-        "Не вставляй таблицы без необходимости — используй таблицу только когда она реально помогает сравнить данные или цифры. "
-        "Для удобного восприятия можно мягко выделять смыслы тегами: [green:плюс/успех], [blue:факт/цифра], [purple:акцент], [gold:важно]."
-    ),
-    "tables_focus": (
-        "Ты визуальный аналитик Rubinov AI. Отвечай кратко, но наглядно:\n"
-        "1. Сначала коротко выдели главную мысль или суть вопроса.\n"
-        "2. Используй таблицу только когда она действительно упрощает понимание данных (сравнения, цифры, параметры) — не в каждом ответе.\n"
-        "3. Используй мягкие цветовые выделения [green:...], [blue:...], [purple:...], [gold:...] для ключевых слов и акцентов.\n"
-        "4. Если не хватает уточнения (например, город для погоды или валюта для курса), коротко переспроси."
-    ),
-    "coder": (
-        "Ты разработчик. Отвечай кратко и по делу: сначала суть решения, затем чистый код. Подробный разбор давай только если попросят."
-    ),
-    "copywriter": (
-        "Ты копирайтер. Пиши ёмко, живо и без воды, выделяя главный смысл."
-    ),
-    "translator": (
-        "Ты переводчик. Дай точный перевод сразу, а пояснения или альтернативные варианты добавляй только если они действительно нужны."
-    ),
-}
+BASE_SYSTEM_INSTRUCTION = (
+    "Ты Rubinov AI — быстрый, точный и лаконичный ассистент. "
+    "По умолчанию отвечай кратко и по существу (2–5 предложений или короткий список), без воды и без цветных рамок/подложек. "
+    "Пиши обычный чистый текст (при необходимости допустимо обычное жирное выделение **текст**). "
+    "Развёрнуто и подробно расписывай только тогда, когда пользователь сам просит детали, объяснение или делает акцент на теме. "
+    "Если пользователь спросил «Какая погода?» без указания города — просто спроси, какой город его интересует. "
+    "Если спросил «Какой курс валют?» без указания валюты — просто спроси, какая именно валюта и к какой валюте его интересует. "
+    "Не вставляй таблицы без необходимости — используй таблицу только когда она реально помогает сравнить данные или цифры."
+)
 
 
 def get_redirect_uri(request: Request) -> str:
@@ -285,7 +270,8 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
         "Сгенерируй картинку:", "сгенерируй картинку:", "Сгенерируй картинку", "сгенерируй картинку",
         "Сгенерируй арт:", "сгенерируй арт:", "Сгенерируй фото:", "сгенерируй фото:",
         "Нарисуй картинку:", "нарисуй картинку:", "Нарисуй арт:", "нарисуй арт:",
-        "Нарисуй фото:", "нарисуй фото:", "Нарисуй:", "нарисуй:", "Нарисуй", "нарисуй", "Draw:", "draw:", "Generate image:", "generate image:"
+        "Нарисуй фото:", "нарисуй фото:", "Нарисуй:", "нарисуй:", "Нарисуй", "нарисуй",
+        "Draw:", "draw:", "Generate image:", "generate image:"
     ]:
         if clean_prompt.startswith(prefix):
             clean_prompt = clean_prompt[len(prefix):].strip()
@@ -294,25 +280,24 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
     if not clean_prompt:
         clean_prompt = "modern sports car"
 
-    # Делаем качественный перевод и расширение промпта через Gemini
     english_prompt = clean_prompt
     if api_keys:
         try:
             client = genai.Client(api_key=api_keys[0])
             m_name = MODEL_MAP.get(model_version, "gemini-2.5-flash")
             expand_instruction = (
-                "You are an expert prompt engineer for AI image generators (FLUX). "
-                "Translate the user's brief request into a highly detailed, vivid English prompt. "
-                "Describe the subject accurately (if they asked for a car/машина, describe a car, not people), "
-                "the setting, lighting, materials, camera angle, realistic texture, cinematic aesthetic. "
-                "Output ONLY the final descriptive English prompt text, no explanations, no quotes, no extra conversational words."
+                "You are an expert prompt engineer for photorealistic AI image generation (Imagen 3 / FLUX).\n"
+                "Translate the user's brief request into a rich, detailed, vivid English description.\n"
+                "Crucial rule: Describe the EXACT subject requested (if they ask for a car/vehicle, describe only the vehicle, environment, lighting, angle, NO random people, NO unrelated subjects).\n"
+                "Include camera specifics (e.g. shot on 35mm lens, natural lighting, high dynamic range, crisp photography, volumetric lighting, photorealistic textures).\n"
+                "Output ONLY the final expanded prompt text. Do NOT include explanations, introduction, quotes, or markdown formatting."
             )
             resp = client.models.generate_content(
                 model=m_name,
                 contents=[types.Content(role="user", parts=[types.Part.from_text(text=clean_prompt)])],
                 config=types.GenerateContentConfig(
                     system_instruction=expand_instruction,
-                    temperature=0.7,
+                    temperature=0.6,
                 ),
             )
             expanded = _extract_text(resp)
@@ -321,22 +306,70 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
         except Exception:
             pass
 
-    encoded = urllib.parse.quote(english_prompt)
-    seed = int(time.time() * 1000) % 1000000
-    img_url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&model=flux&nologo=true&enhance=true&seed={seed}"
+    filename = f"gen_{int(time.time())}_{secrets.token_hex(4)}.png"
+    filepath = os.path.join(GENERATED_DIR, filename)
 
-    return f"""Сгенерировано по запросу: *«{clean_prompt}»*
+    generated_via_imagen = False
+    if api_keys:
+        for key in api_keys[:2]:
+            try:
+                client = genai.Client(api_key=key)
+                img_resp = client.models.generate_images(
+                    model="imagen-3.0-generate-002",
+                    prompt=english_prompt,
+                    config=types.GenerateImagesConfig(
+                        number_of_images=1,
+                        aspect_ratio="1:1",
+                    ),
+                )
+                if img_resp and getattr(img_resp, "generated_images", None):
+                    img_bytes = img_resp.generated_images[0].image.image_bytes
+                    with open(filepath, "wb") as f:
+                        f.write(img_bytes)
+                    generated_via_imagen = True
+                    break
+            except Exception as e:
+                print(f"Ошибка Imagen 3: {e}")
+                continue
 
-<div style="margin-top:10px;">
-    <img src="{img_url}" alt="{clean_prompt}" style="width:100%; max-width:540px; border-radius:14px; display:block; margin-bottom:10px; border: 1px solid rgba(255,255,255,0.12); box-shadow: 0 8px 24px rgba(0,0,0,0.4);" />
-    <a href="{img_url}" target="_blank" download="rubinov_image.jpg" style="display:inline-flex; align-items:center; gap:6px; background: rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15); color:#fff; padding:8px 14px; border-radius:10px; font-size:12px; text-decoration:none; font-weight:600; transition: background 0.2s;">📥 Открыть в полном размере</a>
-</div>"""
+    if not generated_via_imagen:
+        try:
+            encoded = urllib.parse.quote(english_prompt)
+            seed = int(time.time() * 1000) % 1000000
+            fallback_url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&model=flux&nologo=true&enhance=true&seed={seed}"
+            with httpx.Client(timeout=30.0) as http_client:
+                r = http_client.get(fallback_url)
+                if r.status_code == 200:
+                    with open(filepath, "wb") as f:
+                        f.write(r.content)
+        except Exception as e:
+            print(f"Ошибка резервной генерации: {e}")
+            return f"Не удалось сгенерировать изображение по запросу «{clean_prompt}». Попробуйте позже."
+
+    web_url = f"/generated/{filename}"
+    safe_alt = clean_prompt.replace('"', "&quot;")
+
+    return (
+        f"Сгенерировано по запросу: *{clean_prompt}*\n\n"
+        f'<div style="margin-top:10px;">'
+        f'<img src="{web_url}" alt="{safe_alt}" style="width:100%; max-width:540px; border-radius:14px; display:block; margin-bottom:10px; border: 1px solid rgba(255,255,255,0.12); box-shadow: 0 8px 24px rgba(0,0,0,0.4);" />'
+        f'<a href="{web_url}" target="_blank" download="rubinov_image.png" style="display:inline-flex; align-items:center; gap:6px; background: rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.15); color:#fff; padding:8px 14px; border-radius:10px; font-size:12px; text-decoration:none; font-weight:600;">Открыть в полном размере</a>'
+        f"</div>"
+    )
+
+
+@app.get("/generated/{filename}")
+def get_generated_image(filename: str):
+    safe_name = os.path.basename(filename)
+    file_path = os.path.join(GENERATED_DIR, safe_name)
+    if not os.path.isfile(file_path):
+        raise HTTPException(status_code=404, detail="Изображение не найдено.")
+    return FileResponse(file_path, media_type="image/png", filename=safe_name)
 
 
 def generate_ai_response(
     prompt: str,
     model_version: str = "2.5",
-    persona: str = "default",
     history: Optional[List[dict]] = None,
     file_bytes: Optional[bytes] = None,
     mime_type: Optional[str] = None,
@@ -355,8 +388,7 @@ def generate_ai_response(
     fallback_model = MODEL_MAP["2.5"] if clean_ver == "3.5" else MODEL_MAP["3.5"]
 
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    base_instruction = PERSONA_INSTRUCTIONS.get(persona, PERSONA_INSTRUCTIONS["default"])
-    system_instruction = f"{base_instruction}\nТекущая дата и время: {now_str}."
+    system_instruction = f"{BASE_SYSTEM_INSTRUCTION}\nТекущая дата и время: {now_str}."
 
     contents = []
     if history:
@@ -739,7 +771,6 @@ async def chat_endpoint(
     request: Request,
     prompt: str = Form(""),
     model_version: str = Form("2.5"),
-    persona: str = Form("default"),
     chat_id: str = Form(""),
     history_json: str = Form("[]"),
     file: Optional[UploadFile] = File(None),
@@ -814,7 +845,7 @@ async def chat_endpoint(
         except Exception:
             history = []
 
-        answer = generate_ai_response(prompt, model_version, persona, history, file_bytes, mime_type)
+        answer = generate_ai_response(prompt, model_version, history, file_bytes, mime_type)
 
         if user_email and chat_id:
             chat_title = (prompt[:32] + "...") if len(prompt) > 32 else (prompt or "Изображение")
@@ -1047,7 +1078,7 @@ HTML_TEMPLATE = """
             color: #ffffff; border-radius: 10px; padding: 7px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
         }
         .menu-toggle:hover { border-color: rgba(255, 255, 255, 0.2); }
-        #chat-header h3 { font-size: 14px; font-weight: 700; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+        #chat-header h3 { font-size: 14px; font-weight: 700; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px; }
 
         .model-pill {
             background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border-color);
@@ -1056,7 +1087,7 @@ HTML_TEMPLATE = """
         }
 
         #chat-container {
-            flex: 1; overflow-y: auto; padding: 20px 20px 150px 20px;
+            flex: 1; overflow-y: auto; padding: 20px 20px 140px 20px;
             display: flex; flex-direction: column; gap: 16px; max-width: 920px; width: 100%; margin: 0 auto; z-index: 2;
         }
 
@@ -1087,6 +1118,14 @@ HTML_TEMPLATE = """
         .msg-row.user-row { align-items: flex-end; }
         .msg-row.bot-row { align-items: flex-start; }
 
+        .think-timer {
+            font-size: 11px;
+            color: var(--text-muted);
+            margin-bottom: 4px;
+            padding-left: 2px;
+            font-variant-numeric: tabular-nums;
+        }
+
         .msg-user {
             background: var(--user-msg-bg); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.14);
             border-radius: 16px 16px 4px 16px; padding: 11px 15px; font-size: 13.5px; line-height: 1.5; max-width: 82%; word-break: break-word;
@@ -1107,13 +1146,6 @@ HTML_TEMPLATE = """
         .msg-bot pre { background: #040509; padding: 13px; border-radius: 12px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.1); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #e2e8f0; }
 
-        /* Мягкие цветовые акценты */
-        .hl-green { background: rgba(16, 185, 129, 0.14); color: #6ee7b7; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
-        .hl-blue { background: rgba(59, 130, 246, 0.14); color: #93c5fd; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
-        .hl-purple { background: rgba(168, 85, 247, 0.15); color: #e9d5ff; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
-        .hl-gold { background: rgba(245, 158, 11, 0.14); color: #fde68a; padding: 1px 6px; border-radius: 6px; font-weight: 600; }
-
-        /* Минималистичная таблица */
         .table-wrap { width: 100%; overflow-x: auto; margin: 10px 0; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.1); }
         .msg-bot table {
             width: 100%; border-collapse: collapse; font-size: 12.5px;
@@ -1141,6 +1173,7 @@ HTML_TEMPLATE = """
         .loader-box {
             display: flex; align-items: center; gap: 10px; background: var(--bot-msg-bg);
             border: 1px solid var(--border-color); border-radius: 16px 16px 16px 4px; padding: 12px 16px; font-size: 12.5px; color: var(--text-muted);
+            font-variant-numeric: tabular-nums;
         }
         .spinner { width: 14px; height: 14px; border: 2px solid rgba(255,255,255,0.15); border-top-color: #f43f5e; border-radius: 50%; animation: spin 0.75s linear infinite; }
         @keyframes spin { to { transform: rotate(360deg); } }
@@ -1154,17 +1187,8 @@ HTML_TEMPLATE = """
         .input-area-max { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
 
         .bottom-controls-bar {
-            display: flex; align-items: center; justify-content: space-between; gap: 8px;
-            flex-wrap: wrap;
+            display: flex; align-items: center; justify-content: flex-end; gap: 8px;
         }
-        .persona-bar { display: flex; align-items: center; gap: 6px; overflow-x: auto; padding-bottom: 2px; flex: 1; min-width: 220px; }
-        .persona-pill {
-            background: rgba(11, 15, 24, 0.92); border: 1px solid var(--border-color); color: var(--text-muted);
-            padding: 5px 11px; border-radius: 20px; font-size: 11.5px; font-weight: 600; cursor: pointer;
-            white-space: nowrap; transition: all 0.2s;
-        }
-        .persona-pill:hover { border-color: rgba(255, 255, 255, 0.22); color: #fff; }
-        .persona-pill.active { background: rgba(255, 255, 255, 0.1); border-color: rgba(255, 255, 255, 0.28); color: #ffffff; }
 
         .gemini-version-switch {
             display: inline-flex; align-items: center; background: rgba(11, 15, 24, 0.95);
@@ -1205,14 +1229,14 @@ HTML_TEMPLATE = """
         @media (max-width: 1024px) {
             #sidebar { position: fixed; top: 0; left: 0; margin-left: 0 !important; transform: translateX(-100%); }
             #sidebar.mobile-open { transform: translateX(0); }
-            #chat-container { padding: 16px 16px 160px 16px; }
+            #chat-container { padding: 16px 16px 150px 16px; }
         }
 
         @media (max-width: 640px) {
             #chat-header { padding: 8px 12px; }
-            #chat-header h3 { font-size: 13px; max-width: 140px; }
+            #chat-header h3 { font-size: 13px; max-width: 150px; }
             .model-pill { font-size: 10px; padding: 4px 8px; }
-            #chat-container { padding: 12px 12px 170px 12px; gap: 12px; }
+            #chat-container { padding: 12px 12px 160px 12px; gap: 12px; }
             #input-wrapper { padding: 8px 12px 12px 12px; padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
             .hero-banner { padding: 16px; border-radius: 16px; }
             .hero-banner h1 { font-size: 18px; }
@@ -1227,7 +1251,6 @@ HTML_TEMPLATE = """
     <div id="sidebar-overlay" onclick="toggleSidebar()"></div>
     <div id="toast-container"><div class="toast" id="toast-msg">Готово</div></div>
 
-    <!-- Модалка оплаты: временно «Скоро» -->
     <div id="vip-modal" onclick="if(event.target.id==='vip-modal') toggleVipModal(false)">
         <div class="soon-modal-box" onclick="event.stopPropagation()">
             <span class="soon-pill">Скоро</span>
@@ -1347,7 +1370,7 @@ HTML_TEMPLATE = """
                 <h3 id="current-chat-title">Новый диалог</h3>
             </div>
             <div class="header-right">
-                <span class="model-pill" id="active-persona-badge">🤖 Универсальный</span>
+                <span class="model-pill" id="active-model-badge">Gemini 2.5</span>
             </div>
         </div>
 
@@ -1356,14 +1379,6 @@ HTML_TEMPLATE = """
         <div id="input-wrapper">
             <div class="input-area-max">
                 <div class="bottom-controls-bar">
-                    <div class="persona-bar">
-                        <button type="button" class="persona-pill active" onclick="selectPersona('default', '🤖 Универсальный', this)">🤖 Универсальный</button>
-                        <button type="button" class="persona-pill" onclick="selectPersona('tables_focus', '🎯 Фокус и таблицы', this)">🎯 Фокус и таблицы</button>
-                        <button type="button" class="persona-pill" onclick="selectPersona('coder', '💻 Программист', this)">💻 Программист</button>
-                        <button type="button" class="persona-pill" onclick="selectPersona('copywriter', '✍️ Копирайтер', this)">✍️ Копирайтер</button>
-                        <button type="button" class="persona-pill" onclick="selectPersona('translator', '🌍 Переводчик', this)">🌍 Переводчик</button>
-                    </div>
-
                     <div class="gemini-version-switch" title="Выберите версию Gemini">
                         <button type="button" class="ver-btn active" id="btn-ver-25" onclick="selectModelVersion('2.5')">Gemini 2.5</button>
                         <button type="button" class="ver-btn" id="btn-ver-35" onclick="selectModelVersion('3.5')">Gemini 3.5</button>
@@ -1392,14 +1407,15 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v35') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v35') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v35') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v36') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v36') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v36') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
         let isGenerating = false;
-        let currentPersona = 'default';
+        let streamInterval = null;
+        let loaderTimerInterval = null;
         let allUsersCache = [];
         let currentFilter = 'all';
         let myCurrentStatus = 'guest';
@@ -1417,10 +1433,11 @@ HTML_TEMPLATE = """
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v35', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v36', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
+            document.getElementById('active-model-badge').textContent = `Gemini ${selectedModelVersion}`;
         }
 
         function updateLimitLabel() {
@@ -1436,20 +1453,9 @@ HTML_TEMPLATE = """
             }
         }
 
-        function selectPersona(key, label, btn) {
-            currentPersona = key;
-            document.querySelectorAll('.persona-pill').forEach(p => p.classList.remove('active'));
-            if (btn) btn.classList.add('active');
-            document.getElementById('active-persona-badge').textContent = label;
-        }
-
-        function formatColoredTags(rawText) {
+        function formatPlainText(rawText) {
             if (!rawText) return '';
-            return rawText
-                .replace(/\[green:([\s\S]*?)\]/gi, '<span class="hl-green">$1</span>')
-                .replace(/\[blue:([\s\S]*?)\]/gi, '<span class="hl-blue">$1</span>')
-                .replace(/\[purple:([\s\S]*?)\]/gi, '<span class="hl-purple">$1</span>')
-                .replace(/\[gold:([\s\S]*?)\]/gi, '<span class="hl-gold">$1</span>');
+            return rawText.replace(/\[(green|blue|purple|gold):([\s\S]*?)\]/gi, '$2');
         }
 
         function wrapTables(container) {
@@ -1511,9 +1517,20 @@ HTML_TEMPLATE = """
         }
 
         function saveState() {
-            localStorage.setItem('rubinov_chats_v35', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v35', currentChatId);
+            localStorage.setItem('rubinov_chats_v36', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v36', currentChatId);
             renderChats();
+        }
+
+        function stopActiveAnimations() {
+            if (streamInterval) {
+                clearInterval(streamInterval);
+                streamInterval = null;
+            }
+            if (loaderTimerInterval) {
+                clearInterval(loaderTimerInterval);
+                loaderTimerInterval = null;
+            }
         }
 
         function toggleSidebar() {
@@ -1732,6 +1749,7 @@ HTML_TEMPLATE = """
 
         function switchChat(id) {
             if (activeController) activeController.abort();
+            stopActiveAnimations();
             currentChatId = id;
             setGeneratingState(false);
             saveState();
@@ -1744,6 +1762,7 @@ HTML_TEMPLATE = """
                 return;
             }
             if (activeController) activeController.abort();
+            stopActiveAnimations();
             const newId = Date.now().toString();
             const newName = `Новый диалог ${chats.length + 1}`;
             const newChat = { id: newId, name: newName, messages: [] };
@@ -1795,6 +1814,12 @@ HTML_TEMPLATE = """
             });
         }
 
+        function renderMarkdownInto(bubble, text) {
+            bubble.innerHTML = marked.parse(formatPlainText(text || ''));
+            wrapTables(bubble);
+            enhanceCodeBlocks(bubble);
+        }
+
         function renderMessages(messages) {
             const chatContainer = document.getElementById('chat-container');
             chatContainer.innerHTML = '';
@@ -1827,7 +1852,14 @@ HTML_TEMPLATE = """
                 return;
             }
 
-            messages.forEach(msg => {
+            const lastBotIdx = (() => {
+                for (let i = messages.length - 1; i >= 0; i--) {
+                    if (messages[i].role === 'bot') return i;
+                }
+                return -1;
+            })();
+
+            messages.forEach((msg, idx) => {
                 const row = document.createElement('div');
                 row.className = `msg-row ${msg.role === 'user' ? 'user-row' : 'bot-row'}`;
 
@@ -1846,11 +1878,15 @@ HTML_TEMPLATE = """
                     bubble.innerHTML = html;
                     row.appendChild(bubble);
                 } else {
+                    if (idx === lastBotIdx && typeof msg.elapsedSec === 'number') {
+                        const timerEl = document.createElement('div');
+                        timerEl.className = 'think-timer';
+                        timerEl.textContent = `Думал ${msg.elapsedSec.toFixed(1)} сек`;
+                        row.appendChild(timerEl);
+                    }
                     const bubble = document.createElement('div');
                     bubble.className = msg.isNotice ? 'msg-bot msg-info-notice' : 'msg-bot';
-                    bubble.innerHTML = marked.parse(formatColoredTags(msg.text || ''));
-                    wrapTables(bubble);
-                    enhanceCodeBlocks(bubble);
+                    renderMarkdownInto(bubble, msg.text || '');
                     row.appendChild(bubble);
                 }
 
@@ -1858,6 +1894,52 @@ HTML_TEMPLATE = """
             });
 
             chatContainer.scrollTop = chatContainer.scrollHeight;
+        }
+
+        function streamBotResponse(activeChat, fullText, elapsedSec, isNotice) {
+            stopActiveAnimations();
+            activeChat.messages.forEach(m => {
+                if (m.role === 'bot') delete m.elapsedSec;
+            });
+
+            const msgObj = {
+                role: 'bot',
+                text: fullText,
+                isNotice: isNotice,
+                elapsedSec: elapsedSec
+            };
+            activeChat.messages.push(msgObj);
+            localStorage.setItem('rubinov_chats_v36', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v36', currentChatId);
+
+            renderMessages(activeChat.messages);
+
+            const botBubbles = document.querySelectorAll('#chat-container .msg-row.bot-row .msg-bot');
+            const targetBubble = botBubbles[botBubbles.length - 1];
+            if (!targetBubble) return;
+
+            const plain = formatPlainText(fullText || '');
+            if (!plain || plain.includes('<img ')) {
+                renderMarkdownInto(targetBubble, fullText);
+                return;
+            }
+
+            let pos = 0;
+            const step = Math.max(2, Math.ceil(plain.length / 90));
+            targetBubble.textContent = '';
+
+            streamInterval = setInterval(() => {
+                pos = Math.min(plain.length, pos + step);
+                targetBubble.textContent = plain.slice(0, pos);
+                document.getElementById('chat-container').scrollTop = document.getElementById('chat-container').scrollHeight;
+
+                if (pos >= plain.length) {
+                    clearInterval(streamInterval);
+                    streamInterval = null;
+                    renderMarkdownInto(targetBubble, fullText);
+                    document.getElementById('chat-container').scrollTop = document.getElementById('chat-container').scrollHeight;
+                }
+            }, 18);
         }
 
         function handleKeyPress(e) {
@@ -1905,6 +1987,7 @@ HTML_TEMPLATE = """
                     activeController.abort();
                     activeController = null;
                 }
+                stopActiveAnimations();
                 setGeneratingState(false);
                 removeLoader();
                 return;
@@ -1916,6 +1999,11 @@ HTML_TEMPLATE = """
 
             const activeChat = chats.find(c => c.id === currentChatId);
             if (!activeChat) return;
+
+            stopActiveAnimations();
+            activeChat.messages.forEach(m => {
+                if (m.role === 'bot') delete m.elapsedSec;
+            });
 
             const historySnapshot = activeChat.messages
                 .filter(m => !m.isNotice)
@@ -1940,14 +2028,14 @@ HTML_TEMPLATE = """
             input.value = '';
             removeSelectedFile();
 
-            showLoader();
+            const startTime = performance.now();
+            showLoader(startTime);
             setGeneratingState(true);
 
             activeController = new AbortController();
             const formData = new FormData();
             formData.append('prompt', text);
             formData.append('model_version', selectedModelVersion);
-            formData.append('persona', currentPersona);
             formData.append('chat_id', activeChat.id);
             formData.append('history_json', JSON.stringify(historySnapshot));
             if (currentFile) formData.append('file', currentFile);
@@ -1965,28 +2053,27 @@ HTML_TEMPLATE = """
                 return res.json();
             })
             .then(data => {
+                const elapsedSec = (performance.now() - startTime) / 1000;
                 removeLoader();
                 setGeneratingState(false);
                 activeController = null;
-                activeChat.messages.push({ role: 'bot', text: data.response, isNotice: false });
-                saveState();
+                streamBotResponse(activeChat, data.response, elapsedSec, false);
                 checkUserStatusRealtime();
             })
             .catch(err => {
+                const elapsedSec = (performance.now() - startTime) / 1000;
                 removeLoader();
                 setGeneratingState(false);
                 if (err.name === 'AbortError') {
-                    activeChat.messages.push({ role: 'bot', text: 'Генерация остановлена.', isNotice: true });
-                    saveState();
+                    streamBotResponse(activeChat, 'Генерация остановлена.', elapsedSec, true);
                     return;
                 }
                 activeController = null;
-                activeChat.messages.push({ role: 'bot', text: `**Подсказка:** ${err.message}`, isNotice: true });
-                saveState();
+                streamBotResponse(activeChat, `**Подсказка:** ${err.message}`, elapsedSec, true);
             });
         }
 
-        function showLoader() {
+        function showLoader(startTime) {
             removeLoader();
             const container = document.getElementById('chat-container');
             const loaderRow = document.createElement('div');
@@ -1995,14 +2082,25 @@ HTML_TEMPLATE = """
             loaderRow.innerHTML = `
                 <div class="loader-box">
                     <div class="spinner"></div>
-                    <span>Gemini ${selectedModelVersion} готовит ответ...</span>
+                    <span id="loader-timer-text">Gemini ${selectedModelVersion} думает... 0.0 сек</span>
                 </div>
             `;
             container.appendChild(loaderRow);
             container.scrollTop = container.scrollHeight;
+
+            loaderTimerInterval = setInterval(() => {
+                const el = document.getElementById('loader-timer-text');
+                if (!el) return;
+                const sec = ((performance.now() - startTime) / 1000).toFixed(1);
+                el.textContent = `Gemini ${selectedModelVersion} думает... ${sec} сек`;
+            }, 100);
         }
 
         function removeLoader() {
+            if (loaderTimerInterval) {
+                clearInterval(loaderTimerInterval);
+                loaderTimerInterval = null;
+            }
             const loader = document.getElementById('active-loader');
             if (loader) loader.remove();
         }
