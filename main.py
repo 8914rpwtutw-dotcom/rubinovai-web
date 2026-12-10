@@ -203,6 +203,25 @@ def get_user_status(email: Optional[str]) -> str:
             return "free"
 
 
+def extract_first_sentence_title(text: str, has_file: bool = False) -> str:
+    clean = " ".join((text or "").strip().split())
+    if not clean:
+        return "Изображение" if has_file else "Новый диалог"
+
+    first_part = clean
+    for idx, ch in enumerate(clean):
+        if ch in ".!?\n":
+            candidate = clean[:idx].strip()
+            if candidate:
+                first_part = candidate
+                break
+
+    first_part = first_part.strip(" \t\r\n\"'«».,!?:;") or clean
+    if len(first_part) > 45:
+        first_part = first_part[:42].rstrip() + "..."
+    return first_part
+
+
 BASE_SYSTEM_INSTRUCTION = (
     "Ты Rubinov AI — быстрый, точный и лаконичный ассистент. "
     "По умолчанию отвечай кратко и по существу (2–5 предложений или короткий список), без воды. "
@@ -619,7 +638,8 @@ def get_user_chats(request: Request):
                     (cid,),
                 )
                 msgs = [{"role": m[0], "text": m[1], "file_name": m[2]} for m in cursor.fetchall()]
-                result.append({"id": cid, "name": cname, "pinned": bool(pinned), "messages": msgs})
+                clean_name = "Новый диалог" if (cname or "").startswith("Новый диалог") else (cname or "Новый диалог")
+                result.append({"id": cid, "name": clean_name, "pinned": bool(pinned), "messages": msgs})
 
     return {"authenticated": True, "chats": result}
 
@@ -631,7 +651,8 @@ async def create_user_chat(request: Request):
         return {"success": True, "local": True}
     body = await request.json()
     chat_id = str(body.get("id") or int(time.time() * 1000))
-    name = (body.get("name") or "Новый диалог")[:60]
+    raw_name = (body.get("name") or "Новый диалог").strip()
+    name = ("Новый диалог" if raw_name.startswith("Новый диалог") else raw_name)[:60]
     pinned = bool(body.get("pinned", False))
 
     with get_db() as conn:
@@ -869,14 +890,19 @@ async def chat_endpoint(
         answer = generate_ai_response(prompt, model_version, history, file_bytes, mime_type)
 
         if user_email and chat_id:
-            chat_title = (prompt[:32] + "...") if len(prompt) > 32 else (prompt or "Изображение")
+            chat_title = extract_first_sentence_title(prompt, has_file=bool(file_name))
             with get_db() as conn:
                 with conn.cursor() as cursor:
                     cursor.execute(
                         """
                         INSERT INTO chats (id, user_email, name, updated_at)
                         VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
-                        ON CONFLICT (id) DO UPDATE SET updated_at = CURRENT_TIMESTAMP
+                        ON CONFLICT (id) DO UPDATE SET
+                            name = CASE
+                                WHEN chats.name LIKE 'Новый диалог%%' THEN EXCLUDED.name
+                                ELSE chats.name
+                            END,
+                            updated_at = CURRENT_TIMESTAMP
                         """,
                         (chat_id, clean_email, chat_title),
                     )
@@ -1391,7 +1417,7 @@ HTML_TEMPLATE = """
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v3.7</span>
+                <span style="font-size:10px; opacity:0.65;">v3.8</span>
             </div>
         </div>
     </div>
@@ -1442,9 +1468,9 @@ HTML_TEMPLATE = """
     </div>
 
     <script>
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v37') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v37') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v37') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v38') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v38') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v38') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -1466,6 +1492,29 @@ HTML_TEMPLATE = """
             setTimeout(() => container.classList.remove('active'), 2200);
         }
 
+        function sanitizeChatName(name) {
+            const trimmed = (name || '').trim();
+            if (!trimmed || /^Новый диалог(\s+\d+)?$/i.test(trimmed)) {
+                return 'Новый диалог';
+            }
+            return trimmed;
+        }
+
+        function buildTitleFromFirstSentence(text, hasFile) {
+            const clean = (text || '').replace(/\s+/g, ' ').trim();
+            if (!clean) {
+                return hasFile ? 'Изображение' : 'Новый диалог';
+            }
+            const match = clean.match(/^[^.!?]+/);
+            let firstSentence = (match ? match[0] : clean).trim();
+            firstSentence = firstSentence.replace(/^[\s"'«».,!?:;—–-]+|[\s"'«».,!?:;—–-]+$/g, '');
+            if (!firstSentence) firstSentence = clean;
+            if (firstSentence.length > 45) {
+                firstSentence = firstSentence.slice(0, 42).trim() + '...';
+            }
+            return firstSentence;
+        }
+
         function sortChatsList() {
             chats.sort((a, b) => {
                 const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
@@ -1476,7 +1525,7 @@ HTML_TEMPLATE = """
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v37', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v38', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
@@ -1526,7 +1575,11 @@ HTML_TEMPLATE = """
                 if (!res.ok) return;
                 const data = await res.json();
                 if (data.authenticated && Array.isArray(data.chats) && data.chats.length > 0) {
-                    chats = data.chats.map(c => ({ ...c, pinned: Boolean(c.pinned) }));
+                    chats = data.chats.map(c => ({
+                        ...c,
+                        name: sanitizeChatName(c.name),
+                        pinned: Boolean(c.pinned)
+                    }));
                     sortChatsList();
                     if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
                         currentChatId = chats[0].id;
@@ -1560,8 +1613,9 @@ HTML_TEMPLATE = """
         checkUserStatusRealtime();
         syncChatsFromServer();
 
+        chats = chats.map(c => ({ ...c, name: sanitizeChatName(c.name), pinned: Boolean(c.pinned) }));
         if (chats.length === 0) {
-            const initialChat = { id: Date.now().toString(), name: 'Новый диалог 1', pinned: false, messages: [] };
+            const initialChat = { id: Date.now().toString(), name: 'Новый диалог', pinned: false, messages: [] };
             chats.push(initialChat);
             currentChatId = initialChat.id;
             saveState();
@@ -1572,8 +1626,8 @@ HTML_TEMPLATE = """
 
         function saveState() {
             sortChatsList();
-            localStorage.setItem('rubinov_chats_v37', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v37', currentChatId);
+            localStorage.setItem('rubinov_chats_v38', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v38', currentChatId);
             renderChats();
         }
 
@@ -1799,12 +1853,14 @@ HTML_TEMPLATE = """
             document.getElementById('chat-count').textContent = chats.length;
 
             chats.forEach(chat => {
+                const displayName = sanitizeChatName(chat.name);
+                chat.name = displayName;
                 const item = document.createElement('div');
                 item.className = `chat-item ${chat.id === currentChatId ? 'active' : ''} ${chat.pinned ? 'pinned' : ''}`;
                 item.onclick = () => switchChat(chat.id);
                 const pinTitle = chat.pinned ? 'Открепить чат' : 'Закрепить чат';
                 item.innerHTML = `
-                    <span class="chat-item-title">${chat.pinned ? '📌 ' : ''}${escapeHtml(chat.name)}</span>
+                    <span class="chat-item-title">${chat.pinned ? '📌 ' : ''}${escapeHtml(displayName)}</span>
                     <div class="chat-item-actions">
                         <button type="button" class="chat-icon-btn ${chat.pinned ? 'pinned-active' : ''}" title="${pinTitle}" onclick="event.stopPropagation(); togglePinChat('${chat.id}')">📌</button>
                         ${chats.length > 1 ? `<button type="button" class="chat-icon-btn" title="Удалить чат" onclick="event.stopPropagation(); deleteChat('${chat.id}')">×</button>` : ''}
@@ -1815,7 +1871,8 @@ HTML_TEMPLATE = """
 
             const active = chats.find(c => c.id === currentChatId);
             if (active) {
-                document.getElementById('current-chat-title').textContent = (active.pinned ? '📌 ' : '') + active.name;
+                const titleText = sanitizeChatName(active.name);
+                document.getElementById('current-chat-title').textContent = (active.pinned ? '📌 ' : '') + titleText;
                 renderMessages(active.messages);
             }
         }
@@ -1837,7 +1894,7 @@ HTML_TEMPLATE = """
             if (activeController) activeController.abort();
             stopActiveAnimations();
             const newId = Date.now().toString();
-            const newName = `Новый диалог ${chats.length + 1}`;
+            const newName = 'Новый диалог';
             const newChat = { id: newId, name: newName, pinned: false, messages: [] };
             chats.unshift(newChat);
             currentChatId = newId;
@@ -1982,8 +2039,8 @@ HTML_TEMPLATE = """
                 elapsedSec: elapsedSec
             };
             activeChat.messages.push(msgObj);
-            localStorage.setItem('rubinov_chats_v37', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v37', currentChatId);
+            localStorage.setItem('rubinov_chats_v38', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v38', currentChatId);
 
             renderMessages(activeChat.messages);
 
@@ -2083,8 +2140,9 @@ HTML_TEMPLATE = """
                 .slice(-6)
                 .map(m => ({ role: m.role, text: m.text }));
 
-            if (activeChat.messages.length === 0 && text) {
-                activeChat.name = text.length > 26 ? text.substring(0, 26) + '...' : text;
+            const isFirstMessage = activeChat.messages.length === 0 || /^Новый диалог(\s+\d+)?$/i.test((activeChat.name || '').trim());
+            if (isFirstMessage) {
+                activeChat.name = buildTitleFromFirstSentence(text, Boolean(selectedFile));
             }
 
             const currentFile = selectedFile;
