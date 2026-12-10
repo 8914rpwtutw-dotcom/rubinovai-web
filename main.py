@@ -24,7 +24,7 @@ app = FastAPI(title="Rubinov AI")
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["*"])
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v3"),
+    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v4"),
     https_only=True,
     same_site="lax",
     max_age=60 * 60 * 24 * 30,
@@ -1046,7 +1046,6 @@ async def reply_ticket(ticket_id: int, request: Request):
                     )
 
             if new_status == "closed" and (is_admin or t_row[1].lower() == user_email):
-                # Закрываем заявку и стираем переписку тикета
                 cursor.execute("DELETE FROM ticket_messages WHERE ticket_id = %s", (ticket_id,))
                 cursor.execute(
                     """
@@ -1234,8 +1233,7 @@ async def chat_endpoint(
         raise HTTPException(status_code=500, detail="Сервис временно не отвечает. Попробуйте через пару секунд.")
 
 
-HTML_TEMPLATE = """
-<!DOCTYPE html>
+HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
@@ -1853,14 +1851,12 @@ HTML_TEMPLATE = """
     <div id="sidebar-overlay" onclick="toggleSidebar()"></div>
     <div id="toast-container"><div class="toast" id="toast-msg">Готово</div></div>
 
-    <!-- Кнопка открытия выдвижного окна справа -->
     <button type="button" id="drawer-pill-btn" onclick="toggleRightDrawer(true)">
         <span class="pill-online-dot"></span>
         <span>Панель • Чат и тикеты</span>
         <span class="red-alert-badge" id="pill-unread-badge">0</span>
     </button>
 
-    <!-- Выдвижное окно справа (Right Drawer) -->
     <aside id="right-drawer">
         <div class="drawer-top">
             <div class="drawer-tabs">
@@ -3329,4 +3325,4 @@ HTML_TEMPLATE = """
         renderChats();
     </script>
 </body>
-</html>
+</html>"""
