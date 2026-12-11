@@ -63,8 +63,11 @@ TOUCH_BG_PATH = os.path.join(GENERATED_DIR, "touch_bg_332bb862f5c87aba62c47dffcf
 
 def _load_touch_bg_data_uri() -> str:
     candidates = [
-        TOUCH_BG_PATH,
         "./332bb862f5c87aba62c47dffcf4979b0.jpg",
+        "./332bb862f5c87aba62c47dffcf4979b0_2.jpg",
+        "./static/332bb862f5c87aba62c47dffcf4979b0.jpg",
+        "./static/bg-omnom.jpg",
+        TOUCH_BG_PATH,
     ]
     for p in candidates:
         if os.path.isfile(p):
@@ -1349,13 +1352,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <style>
         :root {
             --bg-main: #060607;
-            --bg-sidebar: #0b0b0d;
-            --border-color: rgba(255, 255, 255, 0.14);
-            --border-strong: rgba(255, 255, 255, 0.28);
+            --bg-sidebar: rgba(11, 11, 13, 0.88);
+            --border-color: rgba(255, 255, 255, 0.16);
+            --border-strong: rgba(255, 255, 255, 0.30);
             --text-main: #ffffff;
             --text-muted: #a1a1aa;
-            --user-msg-bg: rgba(255, 255, 255, 0.14);
-            --bot-msg-bg: rgba(12, 12, 15, 0.88);
+            --user-msg-bg: rgba(255, 255, 255, 0.16);
+            --bot-msg-bg: rgba(12, 12, 15, 0.80);
             --touch-bg-image: url("__TOUCH_BG_URL__");
         }
 
@@ -1375,6 +1378,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         #sidebar {
             width: 270px; min-width: 270px; background: var(--bg-sidebar);
+            backdrop-filter: blur(14px);
             border-right: 1px solid var(--border-color); display: flex; flex-direction: column;
             padding: 18px 12px; z-index: 50; height: 100dvh; position: relative;
             transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), margin-left 0.28s cubic-bezier(0.16, 1, 0.3, 1);
@@ -1519,7 +1523,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .badge-open, .badge-pending { background: #ffffff; color: #09090b; border: 1px solid #ffffff; }
         .badge-closed, .badge-replied { background: rgba(255, 255, 255, 0.08); color: #a1a1aa; border: 1px solid rgba(255, 255, 255, 0.16); }
 
-        /* Кнопка тикета справа снизу — просто кругляш */
+        /* Кнопка тикета справа снизу — кругляш */
         #ticket-circle-btn {
             position: fixed;
             right: 16px;
@@ -1528,7 +1532,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             width: 44px;
             height: 44px;
             border-radius: 50%;
-            background: rgba(16, 16, 20, 0.96);
+            background: rgba(16, 16, 20, 0.94);
             border: 1px solid rgba(255, 255, 255, 0.28);
             color: #ffffff;
             display: inline-flex;
@@ -1560,14 +1564,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             display: block;
         }
 
-        /* Плавающее окно тикета (сжимает основной чат, без вкладки чата) */
+        /* Плавающее окно тикета */
         #ticket-floating-window {
             display: none;
             flex: 0 0 380px;
             width: 380px;
             max-width: 100vw;
             height: 100dvh;
-            background: rgba(10, 10, 12, 0.98);
+            background: rgba(10, 10, 12, 0.94);
+            backdrop-filter: blur(14px);
             border-left: 1px solid var(--border-color);
             flex-direction: column;
             z-index: 60;
@@ -1579,7 +1584,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .tfw-header {
             padding: 12px 14px;
             border-bottom: 1px solid var(--border-color);
-            background: #0d0d10;
+            background: rgba(13, 13, 16, 0.85);
             display: flex;
             align-items: center;
             justify-content: space-between;
@@ -1661,7 +1666,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .tfw-footer {
             padding: 10px 12px 14px 12px;
             border-top: 1px solid var(--border-color);
-            background: #0d0d10;
+            background: rgba(13, 13, 16, 0.9);
         }
 
         #admin-modal, #vip-modal, #ticket-detail-modal, #toast-container {
@@ -1760,11 +1765,11 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .ticket-bubble.admin-msg { border-color: rgba(255, 255, 255, 0.35); background: rgba(255, 255, 255, 0.1); }
         .ticket-bubble-meta { font-size: 10.5px; color: var(--text-muted); margin-bottom: 4px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
-        /* Основная область — сжимается при открытии плавающего окна тикета */
+        /* Основная область — с полупрозрачным фоном фотки */
         #main {
             flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; position: relative;
             height: 100dvh; overflow: hidden; z-index: 1;
-            background-color: #060608;
+            background-color: #07080b;
             transition: flex-basis 0.24s ease;
         }
         #main::before {
@@ -1775,8 +1780,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             background-size: cover;
             background-position: center;
             background-repeat: no-repeat;
-            opacity: 0.1;
-            filter: grayscale(100%) contrast(1.02);
+            opacity: 0.38;
             pointer-events: none;
             z-index: 0;
         }
@@ -1784,7 +1788,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             content: '';
             position: absolute;
             inset: 0;
-            background: linear-gradient(180deg, rgba(6, 6, 8, 0.85) 0%, rgba(6, 6, 8, 0.8) 50%, rgba(6, 6, 8, 0.93) 100%);
+            background: linear-gradient(180deg, rgba(6, 7, 10, 0.56) 0%, rgba(6, 7, 10, 0.48) 50%, rgba(6, 7, 10, 0.72) 100%);
             pointer-events: none;
             z-index: 0;
         }
@@ -1792,7 +1796,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         #chat-header {
             min-height: 58px; border-bottom: 1px solid var(--border-color);
             display: flex; align-items: center; justify-content: space-between; gap: 10px;
-            padding: 8px 20px; background: rgba(9, 9, 11, 0.86); backdrop-filter: blur(16px); z-index: 10;
+            padding: 8px 20px; background: rgba(9, 9, 11, 0.72); backdrop-filter: blur(14px); z-index: 10;
         }
         .header-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
         .header-right { display: flex; align-items: center; gap: 8px; }
@@ -1804,7 +1808,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         #chat-header h3 { font-size: 14px; font-weight: 700; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px; }
 
         .model-pill {
-            background: rgba(255, 255, 255, 0.07); border: 1px solid var(--border-color);
+            background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color);
             color: #ffffff; padding: 5px 12px; border-radius: 18px; font-size: 11px; font-weight: 700;
             display: flex; align-items: center; gap: 6px; white-space: nowrap;
         }
@@ -1816,7 +1820,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         .welcome-dashboard { display: flex; flex-direction: column; gap: 14px; width: 100%; margin: auto 0; padding: 10px 0; }
         .hero-banner {
-            background: rgba(12, 12, 15, 0.88); backdrop-filter: blur(14px);
+            background: rgba(12, 12, 15, 0.72); backdrop-filter: blur(12px);
             border: 1px solid var(--border-color); border-radius: 20px; padding: 22px 24px;
         }
         .hero-badge {
@@ -1825,15 +1829,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             padding: 4px 10px; border-radius: 20px; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.5px;
         }
         .hero-banner h1 { font-size: 22px; font-weight: 800; color: #ffffff; line-height: 1.25; margin-bottom: 6px; }
-        .hero-banner p { font-size: 13px; color: #d4d4d8; line-height: 1.5; }
+        .hero-banner p { font-size: 13px; color: #e4e4e7; line-height: 1.5; }
 
         .quick-prompts-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
         .quick-prompt-card {
-            background: rgba(12, 12, 15, 0.86); backdrop-filter: blur(12px); border: 1px solid var(--border-color);
+            background: rgba(12, 12, 15, 0.72); backdrop-filter: blur(10px); border: 1px solid var(--border-color);
             border-radius: 14px; padding: 13px 14px; text-align: left; cursor: pointer; transition: all 0.18s;
             color: #ffffff; display: flex; flex-direction: column; gap: 3px;
         }
-        .quick-prompt-card:hover { background: rgba(24, 24, 28, 0.94); border-color: #ffffff; }
+        .quick-prompt-card:hover { background: rgba(24, 24, 28, 0.86); border-color: #ffffff; }
         .quick-prompt-card strong { font-size: 12.5px; color: #ffffff; }
         .quick-prompt-card span { font-size: 11px; color: var(--text-muted); }
 
@@ -1843,22 +1847,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         .think-timer {
             font-size: 11px;
-            color: var(--text-muted);
+            color: #e4e4e7;
             margin-bottom: 4px;
             padding-left: 2px;
             font-variant-numeric: tabular-nums;
+            text-shadow: 0 1px 4px rgba(0,0,0,0.8);
         }
 
         .msg-user {
-            background: var(--user-msg-bg); backdrop-filter: blur(12px); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.24);
+            background: var(--user-msg-bg); backdrop-filter: blur(10px); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.26);
             border-radius: 16px 16px 4px 16px; padding: 11px 15px; font-size: 13.5px; line-height: 1.5; max-width: 82%; word-break: break-word;
         }
         .msg-bot {
-            background: var(--bot-msg-bg); backdrop-filter: blur(14px); border: 1px solid var(--border-color); color: #f4f4f5;
+            background: var(--bot-msg-bg); backdrop-filter: blur(12px); border: 1px solid var(--border-color); color: #f4f4f5;
             border-radius: 16px 16px 16px 4px; padding: 15px 18px; font-size: 13.5px; line-height: 1.62; max-width: 92%; word-break: break-word;
         }
         .msg-info-notice {
-            background: rgba(16, 16, 20, 0.92); border: 1px solid rgba(255, 255, 255, 0.25);
+            background: rgba(16, 16, 20, 0.84); border: 1px solid rgba(255, 255, 255, 0.25);
             color: #ffffff; border-radius: 13px; padding: 12px 15px; font-size: 12.5px; line-height: 1.5;
         }
         .msg-bot p { margin-bottom: 8px; }
@@ -1866,7 +1871,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .msg-bot ul, .msg-bot ol { margin: 6px 0 10px 18px; }
         .msg-bot li { margin-bottom: 4px; }
         .msg-bot code { background: rgba(255, 255, 255, 0.1); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #ffffff; }
-        .msg-bot pre { background: #050506; padding: 13px; border-radius: 12px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.16); position: relative; }
+        .msg-bot pre { background: rgba(5, 5, 6, 0.9); padding: 13px; border-radius: 12px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.16); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #f4f4f5; }
 
         .txt-green { color: #ffffff; text-decoration: underline; text-underline-offset: 3px; font-weight: 700; }
@@ -1877,7 +1882,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .table-wrap { width: 100%; overflow-x: auto; margin: 10px 0; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.16); }
         .msg-bot table {
             width: 100%; border-collapse: collapse; font-size: 12.5px;
-            background: rgba(10, 10, 13, 0.88);
+            background: rgba(10, 10, 13, 0.85);
         }
         .msg-bot th {
             background: rgba(255, 255, 255, 0.08); color: #ffffff; font-weight: 700;
@@ -1900,7 +1905,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         .loader-box {
             display: flex; align-items: center; gap: 10px; background: var(--bot-msg-bg); backdrop-filter: blur(12px);
-            border: 1px solid var(--border-color); border-radius: 16px 16px 16px 4px; padding: 12px 16px; font-size: 12.5px; color: var(--text-muted);
+            border: 1px solid var(--border-color); border-radius: 16px 16px 16px 4px; padding: 12px 16px; font-size: 12.5px; color: #e4e4e7;
             font-variant-numeric: tabular-nums;
         }
         .spinner { width: 14px; height: 14px; border: 2px solid rgba(255,255,255,0.2); border-top-color: #ffffff; border-radius: 50%; animation: spin 0.75s linear infinite; }
@@ -1909,7 +1914,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         #input-wrapper {
             position: absolute; bottom: 0; left: 0; right: 0;
             padding: 8px 20px 16px 20px; padding-bottom: calc(16px + env(safe-area-inset-bottom));
-            background: linear-gradient(180deg, rgba(6, 6, 8, 0) 0%, rgba(6, 6, 8, 0.92) 78%);
+            background: linear-gradient(180deg, rgba(6, 6, 8, 0) 0%, rgba(6, 6, 8, 0.82) 78%);
             z-index: 20;
         }
         .input-area-max { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
@@ -1919,7 +1924,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         .gemini-version-switch {
-            display: inline-flex; align-items: center; background: rgba(14, 14, 17, 0.95);
+            display: inline-flex; align-items: center; background: rgba(14, 14, 17, 0.86);
+            backdrop-filter: blur(12px);
             border: 1px solid var(--border-color); border-radius: 12px; padding: 3px; gap: 3px; flex-shrink: 0;
         }
         .ver-btn {
@@ -1929,7 +1935,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .ver-btn.active { background: #ffffff; color: #09090b; }
 
         #input-container {
-            background: rgba(12, 12, 15, 0.95); backdrop-filter: blur(22px);
+            background: rgba(12, 12, 15, 0.84); backdrop-filter: blur(16px);
             border: 1px solid var(--border-color); border-radius: 17px;
             padding: 7px 10px; display: flex; flex-direction: column; gap: 6px;
         }
@@ -1939,10 +1945,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         .input-row { display: flex; gap: 7px; align-items: center; width: 100%; }
         .mini-btn {
-            background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color); color: var(--text-muted);
+            background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border-color); color: #e4e4e7;
             padding: 9px; border-radius: 11px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
         }
-        .mini-btn:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
+        .mini-btn:hover { background: rgba(255, 255, 255, 0.14); color: #ffffff; }
         #prompt-input { flex: 1; background: transparent; border: none; color: #ffffff; font-size: 14px; outline: none; min-width: 0; padding: 5px; }
         #prompt-input::placeholder { color: var(--text-muted); }
 
@@ -2052,7 +2058,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
     </div>
 
-    <!-- Улучшенная админ-панель -->
+    <!-- Админ-панель -->
     <div id="admin-modal" onclick="if(event.target.id==='admin-modal') toggleAdminModal(false)">
         <div class="admin-box" onclick="event.stopPropagation()">
             <div class="admin-header">
@@ -2174,7 +2180,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v4.4</span>
+                <span style="font-size:10px; opacity:0.65;">v4.5</span>
             </div>
         </div>
     </div>
@@ -2224,7 +2230,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
     </div>
 
-    <!-- Плавающее окно тикета (только тикет, без чата) -->
+    <!-- Плавающее окно тикета -->
     <aside id="ticket-floating-window">
         <div class="tfw-header">
             <div>
