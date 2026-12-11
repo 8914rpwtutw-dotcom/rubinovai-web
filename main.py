@@ -25,7 +25,7 @@ app = FastAPI(title="Rubinov AI")
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["*"])
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v6"),
+    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v7"),
     https_only=True,
     same_site="lax",
     max_age=60 * 60 * 24 * 30,
@@ -592,7 +592,10 @@ def index(request: Request):
     else:
         badge_class = f"badge-{status}"
         admin_btn = (
-            '<button type="button" class="btn-admin-panel" onclick="toggleAdminModal(true)">👑 Панель управления</button>'
+            '<button type="button" class="btn-admin-panel" onclick="toggleAdminModal(true)">'
+            '<span>👑 Админ-панель</span>'
+            '<span class="red-dot-badge" id="admin-btn-red-dot"></span>'
+            '</button>'
             if status == "admin"
             else ""
         )
@@ -937,7 +940,7 @@ async def admin_update_status(request: Request):
 
 @app.post("/api/tickets/create")
 async def create_ticket(request: Request):
-    user_email = request.session.get("user_email")
+    user_email = (request.session.get("user_email") or "").lower().strip()
     if not user_email:
         raise HTTPException(status_code=401, detail="Войдите через Google.")
     if get_user_status(user_email, request) == "banned":
@@ -956,45 +959,75 @@ async def create_ticket(request: Request):
                 VALUES (%s, %s, 'open', 1, 0)
                 RETURNING id
                 """,
-                (user_email.lower(), message),
+                (user_email, message),
             )
             ticket_id = cursor.fetchone()[0]
             cursor.execute(
                 "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'user', %s)",
-                (ticket_id, user_email.lower(), message),
+                (ticket_id, user_email, message),
+            )
+            cursor.execute(
+                "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, 'Rubinov Bot', 'bot', 'Ожидайте ответа')",
+                (ticket_id,),
             )
     return {"success": True, "ticket_id": ticket_id}
 
 
 @app.get("/api/tickets/my")
 def get_my_tickets(request: Request):
-    user_email = request.session.get("user_email")
+    user_email = (request.session.get("user_email") or "").lower().strip()
     if not user_email:
         return {"tickets": []}
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT id, message, status, unread_for_user, created_at
+                SELECT id, user_email, message, status, unread_for_user, created_at
                 FROM tickets
                 WHERE user_email = %s
                 ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, updated_at DESC
                 """,
-                (user_email.lower(),),
+                (user_email,),
             )
             rows = cursor.fetchall()
-    return {
-        "tickets": [
-            {
-                "id": r[0],
-                "message": r[1],
-                "status": r[2],
-                "unread_count": r[3] or 0,
-                "created_at": str(r[4]),
-            }
-            for r in rows
-        ]
-    }
+            result = []
+            for r in rows:
+                tid = r[0]
+                cursor.execute(
+                    "SELECT id, sender, sender_role, message, created_at FROM ticket_messages WHERE ticket_id = %s ORDER BY id ASC",
+                    (tid,),
+                )
+                msgs = [
+                    {
+                        "id": m[0],
+                        "sender": m[1],
+                        "sender_role": m[2],
+                        "message": m[3],
+                        "created_at": str(m[4]),
+                    }
+                    for m in cursor.fetchall()
+                ]
+                result.append({
+                    "id": tid,
+                    "user_email": r[1],
+                    "message": r[2],
+                    "status": r[3],
+                    "unread_count": r[4] or 0,
+                    "created_at": str(r[5]),
+                    "messages": msgs,
+                })
+    return {"tickets": result}
+
+
+@app.post("/api/tickets/my/mark-read")
+def mark_my_tickets_read(request: Request):
+    user_email = (request.session.get("user_email") or "").lower().strip()
+    if not user_email:
+        return {"success": True}
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("UPDATE tickets SET unread_for_user = 0 WHERE user_email = %s", (user_email,))
+    return {"success": True}
 
 
 @app.get("/api/tickets/{ticket_id}")
@@ -1036,7 +1069,7 @@ def get_ticket_detail(ticket_id: int, request: Request):
                 }
                 for m in cursor.fetchall()
             ]
-            if not msgs and t_row[2] and t_row[3] != "closed":
+            if not msgs and t_row[2]:
                 msgs.append({
                     "id": 0,
                     "sender": t_row[1],
@@ -1080,43 +1113,50 @@ async def reply_ticket(ticket_id: int, request: Request):
             if not is_admin and t_row[1].lower() != user_email:
                 raise HTTPException(status_code=403, detail="Доступ запрещён.")
 
-            if message and t_row[2] != "closed":
-                sender_role = "admin" if is_admin else "user"
-                cursor.execute(
-                    "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, %s, %s)",
-                    (ticket_id, user_email, sender_role, message),
-                )
+            if message:
                 if is_admin:
+                    cursor.execute(
+                        "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'admin', %s)",
+                        (ticket_id, user_email, message),
+                    )
                     cursor.execute(
                         """
                         UPDATE tickets
-                        SET unread_for_user = COALESCE(unread_for_user, 0) + 1,
+                        SET message = %s,
+                            unread_for_user = COALESCE(unread_for_user, 0) + 1,
                             unread_for_admin = 0,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE id = %s
                         """,
-                        (ticket_id,),
+                        (message, ticket_id),
                     )
                 else:
                     cursor.execute(
+                        "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'user', %s)",
+                        (ticket_id, user_email, message),
+                    )
+                    cursor.execute(
+                        "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, 'Rubinov Bot', 'bot', 'Ожидайте ответа')",
+                        (ticket_id,),
+                    )
+                    cursor.execute(
                         """
                         UPDATE tickets
-                        SET unread_for_admin = COALESCE(unread_for_admin, 0) + 1,
+                        SET message = %s,
+                            status = 'open',
+                            unread_for_admin = COALESCE(unread_for_admin, 0) + 1,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE id = %s
                         """,
-                        (ticket_id,),
+                        (message, ticket_id),
                     )
 
-            if new_status == "closed" and (is_admin or t_row[1].lower() == user_email):
-                cursor.execute("DELETE FROM ticket_messages WHERE ticket_id = %s", (ticket_id,))
+            if new_status == "closed" and is_admin:
                 cursor.execute(
                     """
                     UPDATE tickets
                     SET status = 'closed',
-                        message = 'Заявка закрыта, чат очищен',
                         unread_for_admin = 0,
-                        unread_for_user = 0,
                         updated_at = CURRENT_TIMESTAMP
                     WHERE id = %s
                     """,
@@ -1312,11 +1352,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             --bg-sidebar: #0b0b0d;
             --border-color: rgba(255, 255, 255, 0.14);
             --border-strong: rgba(255, 255, 255, 0.28);
-            --accent-primary: #ffffff;
-            --accent-secondary: #d4d4d8;
-            --accent-gradient: linear-gradient(135deg, #ffffff 0%, #d4d4d8 100%);
-            --accent-soft: rgba(255, 255, 255, 0.14);
-            --accent-text: #ffffff;
             --text-main: #ffffff;
             --text-muted: #a1a1aa;
             --user-msg-bg: rgba(255, 255, 255, 0.14);
@@ -1326,7 +1361,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Plus Jakarta Sans', -apple-system, sans-serif; -webkit-tap-highlight-color: transparent; }
         html, body { height: 100%; height: 100dvh; overflow: hidden; background: var(--bg-main); color: var(--text-main); }
-        body { display: flex; position: relative; }
+        body { display: flex; width: 100vw; position: relative; }
 
         ::-webkit-scrollbar { width: 4px; height: 4px; }
         ::-webkit-scrollbar-track { background: transparent; }
@@ -1339,13 +1374,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         #sidebar-overlay.active { display: block; }
 
         #sidebar {
-            width: 280px; min-width: 280px; background: var(--bg-sidebar);
+            width: 270px; min-width: 270px; background: var(--bg-sidebar);
             border-right: 1px solid var(--border-color); display: flex; flex-direction: column;
             padding: 18px 12px; z-index: 50; height: 100dvh; position: relative;
             transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), margin-left 0.28s cubic-bezier(0.16, 1, 0.3, 1);
             box-shadow: 20px 0 50px rgba(0, 0, 0, 0.75);
         }
-        body.sidebar-collapsed #sidebar { margin-left: -280px; }
+        body.sidebar-collapsed #sidebar { margin-left: -270px; }
 
         .brand { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 16px; padding: 0 4px; }
         .brand-left { display: flex; align-items: center; gap: 10px; }
@@ -1365,7 +1400,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         .btn-new-chat:hover { transform: translateY(-1px); background: #e4e4e7; }
 
-        .sidebar-quick-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-bottom: 14px; }
+        .sidebar-quick-actions { display: grid; grid-template-columns: 1fr; gap: 6px; margin-bottom: 14px; }
         .btn-side-action {
             position: relative;
             background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color); color: #ffffff;
@@ -1383,13 +1418,22 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             height: 16px;
             padding: 0 5px;
             border-radius: 999px;
-            background: #ffffff;
-            color: #09090b;
+            background: #ef4444;
+            color: #ffffff;
             font-size: 10px;
             font-weight: 800;
-            border: 1px solid #09090b;
         }
         .red-alert-badge.visible { display: inline-flex; }
+
+        .red-dot-badge {
+            display: none;
+            width: 8px;
+            height: 8px;
+            border-radius: 50%;
+            background: #ef4444;
+            flex-shrink: 0;
+        }
+        .red-dot-badge.visible { display: inline-block; }
 
         .chats-header { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-muted); font-weight: 700; margin-bottom: 6px; padding: 0 4px; text-transform: uppercase; letter-spacing: 0.8px; }
         #chats-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; padding-bottom: 24px; }
@@ -1413,7 +1457,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             background: transparent; border: none; font-weight: 700;
         }
         .chat-icon-btn:hover { color: #ffffff; background: rgba(255, 255, 255, 0.14); }
-        .chat-icon-btn.pinned-active { color: #ffffff; }
 
         #chat-action-popover {
             display: none;
@@ -1476,107 +1519,75 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .badge-open, .badge-pending { background: #ffffff; color: #09090b; border: 1px solid #ffffff; }
         .badge-closed, .badge-replied { background: rgba(255, 255, 255, 0.08); color: #a1a1aa; border: 1px solid rgba(255, 255, 255, 0.16); }
 
-        /* Кнопка в правом нижнем углу */
-        #drawer-pill-btn {
+        /* Кнопка тикета справа снизу — просто кругляш */
+        #ticket-circle-btn {
             position: fixed;
-            right: 18px;
+            right: 16px;
             bottom: 18px;
             z-index: 65;
-            background: rgba(12, 12, 14, 0.95);
-            border: 1px solid rgba(255, 255, 255, 0.26);
+            width: 44px;
+            height: 44px;
+            border-radius: 50%;
+            background: rgba(16, 16, 20, 0.96);
+            border: 1px solid rgba(255, 255, 255, 0.28);
             color: #ffffff;
-            padding: 10px 15px;
-            border-radius: 14px;
-            font-size: 12px;
-            font-weight: 700;
             display: inline-flex;
             align-items: center;
-            gap: 8px;
+            justify-content: center;
             cursor: pointer;
-            box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72);
-            backdrop-filter: blur(16px);
-            transition: transform 0.2s, border-color 0.2s, background 0.2s;
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.72);
+            transition: transform 0.18s, border-color 0.18s, right 0.24s ease;
         }
-        #drawer-pill-btn:hover {
-            transform: translateY(-2px);
+        #ticket-circle-btn:hover {
+            transform: scale(1.05);
             border-color: #ffffff;
-            background: rgba(24, 24, 28, 0.98);
         }
-        #drawer-pill-btn.hidden-pill {
-            opacity: 0;
-            pointer-events: none;
-            transform: translateY(8px);
+        body.ticket-window-open #ticket-circle-btn {
+            right: 396px;
         }
-        .pill-online-dot {
-            width: 8px;
-            height: 8px;
+        #ticket-circle-red-dot {
+            position: absolute;
+            top: 2px;
+            right: 2px;
+            width: 10px;
+            height: 10px;
             border-radius: 50%;
-            background: #ffffff;
+            background: #ef4444;
+            border: 2px solid #0b0b0e;
+            display: none;
+        }
+        #ticket-circle-red-dot.visible {
+            display: block;
         }
 
-        #right-drawer {
-            position: fixed;
-            top: 0;
-            right: 0;
-            width: 410px;
+        /* Плавающее окно тикета (сжимает основной чат, без вкладки чата) */
+        #ticket-floating-window {
+            display: none;
+            flex: 0 0 380px;
+            width: 380px;
             max-width: 100vw;
             height: 100dvh;
             background: rgba(10, 10, 12, 0.98);
-            backdrop-filter: blur(24px);
             border-left: 1px solid var(--border-color);
-            box-shadow: -20px 0 60px rgba(0, 0, 0, 0.85);
-            z-index: 85;
-            display: flex;
             flex-direction: column;
-            transform: translateX(100%);
-            transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1);
+            z-index: 60;
         }
-        #right-drawer.open { transform: translateX(0); }
+        body.ticket-window-open #ticket-floating-window {
+            display: flex;
+        }
 
-        .drawer-top {
+        .tfw-header {
             padding: 12px 14px;
             border-bottom: 1px solid var(--border-color);
+            background: #0d0d10;
             display: flex;
             align-items: center;
             justify-content: space-between;
             gap: 8px;
-            background: #0d0d10;
         }
-        .drawer-tabs { display: flex; align-items: center; gap: 6px; }
-        .drawer-tab-wrap { position: relative; display: inline-flex; flex-direction: column; align-items: center; }
-        .drawer-above-indicator {
-            display: none;
-            align-items: center;
-            gap: 4px;
-            font-size: 9.5px;
-            font-weight: 800;
-            color: #ffffff;
-            background: rgba(255, 255, 255, 0.14);
-            border: 1px solid rgba(255, 255, 255, 0.35);
-            padding: 1px 6px;
-            border-radius: 999px;
-            margin-bottom: 3px;
-        }
-        .drawer-above-indicator.visible { display: inline-flex; }
-        .drawer-tab {
-            background: rgba(255, 255, 255, 0.04);
-            border: 1px solid var(--border-color);
-            color: var(--text-muted);
-            padding: 6px 11px;
-            border-radius: 9px;
-            font-size: 11.5px;
-            font-weight: 700;
-            cursor: pointer;
-            transition: all 0.18s;
-            display: inline-flex;
-            align-items: center;
-            gap: 6px;
-        }
-        .drawer-tab.active {
-            background: #ffffff;
-            color: #09090b;
-            border-color: #ffffff;
-        }
+        .tfw-title { font-size: 13.5px; font-weight: 800; color: #ffffff; }
+        .tfw-subtitle { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+
         .drawer-close-btn {
             background: rgba(255, 255, 255, 0.05);
             border: 1px solid var(--border-color);
@@ -1592,76 +1603,68 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
         .drawer-close-btn:hover { background: rgba(255, 255, 255, 0.14); color: #ffffff; }
 
-        .drawer-subbar {
+        .tfw-meta-bar {
             padding: 8px 14px;
             border-bottom: 1px solid var(--border-color);
-            background: rgba(255, 255, 255, 0.04);
+            background: rgba(255, 255, 255, 0.03);
+            font-size: 11px;
+            color: #d4d4d8;
             display: flex;
-            align-items: center;
             justify-content: space-between;
+            align-items: center;
             gap: 8px;
-            font-size: 11.5px;
-            color: #e4e4e7;
             flex-wrap: wrap;
         }
 
-        .drawer-queue-bar {
-            padding: 8px 14px;
-            border-bottom: 1px solid var(--border-color);
-            background: #09090b;
-            display: none;
-            flex-direction: column;
-            gap: 6px;
-        }
-        .drawer-queue-bar.visible { display: flex; }
-
-        .drawer-body {
+        .tfw-body {
             flex: 1;
             overflow-y: auto;
             padding: 12px 14px;
             display: flex;
             flex-direction: column;
-            gap: 10px;
+            gap: 8px;
         }
 
-        .drawer-msg-card {
-            background: rgba(255, 255, 255, 0.04);
+        .tg-bubble {
+            background: rgba(255, 255, 255, 0.05);
             border: 1px solid var(--border-color);
             border-radius: 12px;
             padding: 9px 11px;
             font-size: 12.5px;
             line-height: 1.45;
             color: #f4f4f5;
+            max-width: 92%;
         }
-        .drawer-msg-card.user {
-            background: rgba(255, 255, 255, 0.12);
+        .tg-bubble.mine {
+            align-self: flex-end;
+            background: rgba(255, 255, 255, 0.14);
             border-color: rgba(255, 255, 255, 0.28);
         }
-        .drawer-msg-role { font-size: 10.5px; font-weight: 700; color: var(--text-muted); margin-bottom: 3px; }
+        .tg-bubble.bot {
+            align-self: flex-start;
+            background: rgba(255, 255, 255, 0.03);
+            border-style: dashed;
+            color: #d4d4d8;
+        }
+        .tg-bubble.admin {
+            align-self: flex-start;
+            background: rgba(255, 255, 255, 0.1);
+            border-color: rgba(255, 255, 255, 0.34);
+        }
+        .tg-meta {
+            font-size: 10px;
+            color: var(--text-muted);
+            margin-bottom: 3px;
+            word-break: break-all;
+        }
 
-        .drawer-footer {
-            padding: 10px 14px 14px 14px;
+        .tfw-footer {
+            padding: 10px 12px 14px 12px;
             border-top: 1px solid var(--border-color);
             background: #0d0d10;
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
         }
 
-        .quick-macros { display: none; gap: 5px; flex-wrap: wrap; }
-        .quick-macros.visible { display: flex; }
-        .macro-chip {
-            background: rgba(255, 255, 255, 0.05);
-            border: 1px solid var(--border-color);
-            color: #e4e4e7;
-            padding: 4px 8px;
-            border-radius: 7px;
-            font-size: 10.5px;
-            cursor: pointer;
-        }
-        .macro-chip:hover { background: rgba(255, 255, 255, 0.14); color: #ffffff; }
-
-        #admin-modal, #user-support-modal, #vip-modal, #ticket-detail-modal, #toast-container {
+        #admin-modal, #vip-modal, #ticket-detail-modal, #toast-container {
             display: none; position: fixed; inset: 0;
             background: rgba(0, 0, 0, 0.84); backdrop-filter: blur(10px); z-index: 100;
             align-items: center; justify-content: center; padding: 14px;
@@ -1672,7 +1675,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             background: #141417; border: 1px solid rgba(255, 255, 255, 0.26); color: #ffffff; padding: 11px 16px;
             border-radius: 12px; font-size: 12.5px; box-shadow: 0 12px 35px rgba(0,0,0,0.75); pointer-events: auto;
         }
-        #admin-modal.active, #user-support-modal.active, #vip-modal.active, #ticket-detail-modal.active, #toast-container.active { display: flex; }
+        #admin-modal.active, #vip-modal.active, #ticket-detail-modal.active, #toast-container.active { display: flex; }
 
         .admin-box {
             background: #0b0b0e; border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 20px;
@@ -1745,9 +1748,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             border-radius: 12px; padding: 12px 14px; margin-bottom: 9px; display: flex; flex-direction: column; gap: 7px;
             cursor: pointer; transition: all 0.18s;
         }
-        .ticket-card.has-unread { border-color: #ffffff; background: rgba(255, 255, 255, 0.08); }
+        .ticket-card.has-unread { border-color: #ef4444; background: rgba(239, 68, 68, 0.08); }
         .ticket-card:hover { background: rgba(255, 255, 255, 0.07); border-color: var(--border-strong); }
-        .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); gap: 8px; }
+        .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); gap: 8px; flex-wrap: wrap; }
         .ticket-msg { font-size: 12.5px; color: #f4f4f5; line-height: 1.45; background: rgba(0,0,0,0.45); padding: 8px 10px; border-radius: 8px; }
         .ticket-thread { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
         .ticket-bubble {
@@ -1755,13 +1758,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             border-radius: 10px; padding: 9px 12px; font-size: 12.5px; line-height: 1.45;
         }
         .ticket-bubble.admin-msg { border-color: rgba(255, 255, 255, 0.35); background: rgba(255, 255, 255, 0.1); }
-        .ticket-bubble-meta { font-size: 10.5px; color: var(--text-muted); margin-bottom: 4px; display: flex; justify-content: space-between; }
+        .ticket-bubble-meta { font-size: 10.5px; color: var(--text-muted); margin-bottom: 4px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
-        /* Основная область с деликатным полупрозрачным фоном */
+        /* Основная область — сжимается при открытии плавающего окна тикета */
         #main {
-            flex: 1; display: flex; flex-direction: column; position: relative;
-            height: 100dvh; overflow: hidden; z-index: 1; min-width: 0;
+            flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; position: relative;
+            height: 100dvh; overflow: hidden; z-index: 1;
             background-color: #060608;
+            transition: flex-basis 0.24s ease;
         }
         #main::before {
             content: '';
@@ -1771,7 +1775,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             background-size: cover;
             background-position: center;
             background-repeat: no-repeat;
-            opacity: 0.11;
+            opacity: 0.1;
             filter: grayscale(100%) contrast(1.02);
             pointer-events: none;
             z-index: 0;
@@ -1780,7 +1784,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             content: '';
             position: absolute;
             inset: 0;
-            background: linear-gradient(180deg, rgba(6, 6, 8, 0.84) 0%, rgba(6, 6, 8, 0.78) 50%, rgba(6, 6, 8, 0.92) 100%);
+            background: linear-gradient(180deg, rgba(6, 6, 8, 0.85) 0%, rgba(6, 6, 8, 0.8) 50%, rgba(6, 6, 8, 0.93) 100%);
             pointer-events: none;
             z-index: 0;
         }
@@ -1955,6 +1959,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             #sidebar.mobile-open { transform: translateX(0); }
             #chat-container { padding: 16px 16px 155px 16px; }
             .admin-stats-strip { grid-template-columns: repeat(2, 1fr); }
+            #ticket-floating-window { position: fixed; right: 0; top: 0; width: 360px; max-width: 92vw; z-index: 80; }
+            body.ticket-window-open #ticket-circle-btn { right: 374px; }
         }
 
         @media (max-width: 640px) {
@@ -1969,7 +1975,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             .btn-action { min-width: 78px; padding: 9px 12px; font-size: 12px; }
             .msg-user { max-width: 92%; font-size: 13px; }
             .msg-bot { max-width: 100%; padding: 13px 14px; font-size: 13px; }
-            #drawer-pill-btn { right: 12px; bottom: 14px; padding: 8px 12px; font-size: 11px; }
+            #ticket-circle-btn { right: 12px; bottom: 14px; width: 40px; height: 40px; }
+            body.ticket-window-open #ticket-circle-btn { right: calc(100vw - 54px); }
+            #ticket-floating-window { width: 100vw; max-width: 100vw; }
             .admin-stats-strip { grid-template-columns: repeat(2, 1fr); }
             .admin-search-input { min-width: 100%; }
         }
@@ -2001,61 +2009,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </button>
     </div>
 
-    <button type="button" id="drawer-pill-btn" onclick="toggleRightDrawer(true)">
-        <span class="pill-online-dot"></span>
-        <span>Панель • Чат и тикеты</span>
-        <span class="red-alert-badge" id="pill-unread-badge">0</span>
+    <!-- Круглая кнопка тикета справа снизу -->
+    <button type="button" id="ticket-circle-btn" onclick="toggleTicketFloatingWindow()" title="Тикет">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
+            <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
+        </svg>
+        <span id="ticket-circle-red-dot"></span>
     </button>
-
-    <aside id="right-drawer">
-        <div class="drawer-top">
-            <div class="drawer-tabs">
-                <div class="drawer-tab-wrap">
-                    <button type="button" class="drawer-tab active" id="dtab-chat" onclick="switchDrawerTab('chat')">💬 Чат</button>
-                </div>
-                <div class="drawer-tab-wrap">
-                    <span class="drawer-above-indicator" id="drawer-above-ticket-alert">● Новый тикет</span>
-                    <button type="button" class="drawer-tab" id="dtab-tickets" onclick="switchDrawerTab('tickets')">
-                        <span>🎫 Тикеты</span>
-                        <span class="red-alert-badge" id="drawer-ticket-badge">0</span>
-                    </button>
-                </div>
-            </div>
-            <button type="button" class="drawer-close-btn" title="Скрыть панель" onclick="toggleRightDrawer(false)">→</button>
-        </div>
-
-        <div class="drawer-subbar">
-            <span id="drawer-status-line">Быстрый доступ к чату и тикетам</span>
-            <div style="display:flex; gap:6px; align-items:center;">
-                <button type="button" class="filter-btn" id="drawer-clear-chat-btn" style="padding:3px 8px; font-size:10.5px;" onclick="clearCurrentChat()">Очистить чат</button>
-                <button type="button" class="filter-btn" id="drawer-back-btn" style="display:none; padding:3px 8px; font-size:10.5px;" onclick="drawerBackToTickets()">← К списку</button>
-            </div>
-        </div>
-
-        <div class="drawer-queue-bar" id="drawer-queue-bar">
-            <div style="display:flex; gap:6px; align-items:center; justify-content:space-between;">
-                <div style="display:flex; gap:5px;">
-                    <button type="button" class="filter-btn active" id="qsort-queue" style="padding:4px 8px; font-size:10.5px;" onclick="setDrawerQueueSort('queue')">Очередь (FIFO)</button>
-                    <button type="button" class="filter-btn" id="qsort-latest" style="padding:4px 8px; font-size:10.5px;" onclick="setDrawerQueueSort('latest')">Свежие</button>
-                </div>
-                <input type="text" id="drawer-ticket-search" oninput="renderDrawerContent()" placeholder="Поиск #ID / email..." style="width:140px; background:rgba(255,255,255,0.05); border:1px solid var(--border-color); color:#fff; padding:4px 8px; border-radius:7px; font-size:11px; outline:none;" />
-            </div>
-        </div>
-
-        <div class="drawer-body" id="drawer-body"></div>
-
-        <div class="drawer-footer" id="drawer-footer">
-            <div class="quick-macros" id="drawer-quick-macros">
-                <button type="button" class="macro-chip" onclick="insertDrawerMacro('Принял в работу, разбираюсь с вопросом.')">Принял в работу</button>
-                <button type="button" class="macro-chip" onclick="insertDrawerMacro('Уточните, пожалуйста, подробности или скриншот.')">Уточнить детали</button>
-                <button type="button" class="macro-chip" onclick="insertDrawerMacro('Вопрос решён, закрываю заявку.')">Закрыть после ответа</button>
-            </div>
-            <form onsubmit="handleDrawerSubmit(event)" style="display:flex; gap:7px; align-items:center;">
-                <input type="text" id="drawer-input" placeholder="Написать сообщение..." style="flex:1; background:rgba(255,255,255,0.05); border:1px solid var(--border-color); color:#fff; padding:9px 11px; border-radius:10px; font-size:12.5px; outline:none;" />
-                <button type="submit" class="btn-action" id="drawer-send-btn" style="min-width:74px; padding:9px 12px; font-size:12px;">Ок</button>
-            </form>
-        </div>
-    </aside>
 
     <div id="vip-modal" onclick="if(event.target.id==='vip-modal') toggleVipModal(false)">
         <div class="soon-modal-box" onclick="event.stopPropagation()">
@@ -2068,41 +2028,26 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
     </div>
 
+    <!-- Детальное окно тикета (с ID, почтой, закрытием и повторным открытием) -->
     <div id="ticket-detail-modal" onclick="if(event.target.id==='ticket-detail-modal') closeTicketDetail()">
-        <div class="admin-box" style="max-width:580px; height:76dvh;" onclick="event.stopPropagation()">
+        <div class="admin-box" style="max-width:600px; height:78dvh;" onclick="event.stopPropagation()">
             <div class="admin-header">
-                <h3 id="ticket-detail-title">Тикет</h3>
+                <div>
+                    <h3 id="ticket-detail-title">Тикет</h3>
+                    <div id="ticket-detail-sub" style="font-size:11px; color:var(--text-muted); margin-top:2px;"></div>
+                </div>
                 <button type="button" class="admin-close" onclick="closeTicketDetail()">×</button>
             </div>
             <div class="admin-content" id="ticket-detail-body">Загрузка...</div>
             <div style="padding:12px 16px; border-top:1px solid var(--border-color); background:#101014; display:flex; flex-direction:column; gap:8px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                     <span id="ticket-detail-status-badge" class="status-badge badge-open">open</span>
-                    <button type="button" class="filter-btn" id="ticket-toggle-status-btn" onclick="toggleTicketStatus()">Закрыть и очистить</button>
+                    <button type="button" class="filter-btn" id="ticket-toggle-status-btn" onclick="toggleTicketStatus()">Закрыть заявку</button>
                 </div>
                 <form onsubmit="sendTicketReply(event)" style="display:flex; gap:8px;">
-                    <input type="text" id="ticket-reply-input" placeholder="Написать ответ в тикет..." style="flex:1; background:rgba(0,0,0,0.45); border:1px solid var(--border-color); color:#fff; padding:9px 12px; border-radius:10px; font-size:12.5px; outline:none;" />
+                    <input type="text" id="ticket-reply-input" placeholder="Ответить в тикет..." style="flex:1; background:rgba(0,0,0,0.45); border:1px solid var(--border-color); color:#fff; padding:9px 12px; border-radius:10px; font-size:12.5px; outline:none;" />
                     <button type="submit" class="btn-action">Ответить</button>
                 </form>
-            </div>
-        </div>
-    </div>
-
-    <div id="user-support-modal" onclick="if(event.target.id==='user-support-modal') toggleUserSupportModal(false)">
-        <div class="admin-box" style="max-width:540px;" onclick="event.stopPropagation()">
-            <div class="admin-header">
-                <h3>🆘 Поддержка Rubinov AI</h3>
-                <button type="button" class="admin-close" onclick="toggleUserSupportModal(false)">×</button>
-            </div>
-            <div class="admin-content">
-                <form onsubmit="submitUserTicket(event)" style="margin-bottom: 14px;">
-                    <label style="font-size: 12px; color: var(--text-muted); display: block; margin-bottom: 6px;">Опишите ваш вопрос:</label>
-                    <textarea id="user-ticket-input" style="width: 100%; background: rgba(0,0,0,0.45); border: 1px solid var(--border-color); color: #fff; padding: 10px; border-radius: 10px; font-size: 12.5px; outline: none; resize: vertical; min-height: 75px;" placeholder="Напишите сообщение..."></textarea>
-                    <button type="submit" class="btn-action" style="margin-top: 8px; width: 100%;">Отправить</button>
-                </form>
-                <hr style="border: none; border-top: 1px solid var(--border-color); margin: 14px 0;">
-                <h4 style="font-size: 12.5px; color: #fff; margin-bottom: 8px;">Ваши обращения (нажмите, чтобы открыть):</h4>
-                <div id="user-tickets-list">Загрузка...</div>
             </div>
         </div>
     </div>
@@ -2113,7 +2058,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             <div class="admin-header">
                 <div>
                     <h3>Панель управления Rubinov AI</h3>
-                    <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">Управление аккаунтами, лимитами и очередью обращений</div>
+                    <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">Управление аккаунтами, лимитами и очередью тикетов</div>
                 </div>
                 <div style="display:flex; gap:8px; align-items:center;">
                     <button type="button" class="filter-btn" onclick="refreshAdminData()">↻ Обновить</button>
@@ -2144,14 +2089,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <div class="admin-nav-left">
                     <button type="button" class="tab-btn active" id="tab-users-btn" onclick="switchAdminTab('users')">Пользователи</button>
                     <div style="display:inline-flex; flex-direction:column; align-items:center;">
-                        <span class="drawer-above-indicator" id="admin-above-ticket-alert">● Новые тикеты</span>
+                        <span class="red-dot-badge" id="admin-tab-red-dot" style="margin-bottom:3px;"></span>
                         <button type="button" class="tab-btn" id="tab-tickets-btn" onclick="switchAdminTab('tickets')">
                             <span>Тикеты</span>
                             <span class="red-alert-badge" id="admin-tab-ticket-badge">0</span>
                         </button>
                     </div>
                 </div>
-                <input type="text" class="admin-search-input" id="admin-search-input" oninput="handleAdminSearchInput()" placeholder="Поиск по email или тексту тикета..." />
+                <input type="text" class="admin-search-input" id="admin-search-input" oninput="handleAdminSearchInput()" placeholder="Поиск по email, ID или тексту..." />
             </div>
 
             <div id="admin-tab-users" style="display: flex; flex-direction: column; flex: 1; overflow: hidden;">
@@ -2220,10 +2165,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <div class="sidebar-quick-actions">
             <button type="button" class="btn-side-action btn-side-vip" onclick="toggleVipModal(true)">Скоро • Тарифы</button>
-            <button type="button" class="btn-side-action" onclick="toggleUserSupportModal(true)">
-                <span>🆘 Поддержка</span>
-                <span class="red-alert-badge" id="sidebar-support-badge">0</span>
-            </button>
         </div>
 
         <div class="chats-header"><span>История чатов (<span id="chat-count">1</span>/10)</span></div>
@@ -2233,7 +2174,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v4.3</span>
+                <span style="font-size:10px; opacity:0.65;">v4.4</span>
             </div>
         </div>
     </div>
@@ -2247,7 +2188,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <h3 id="current-chat-title">Новый диалог</h3>
             </div>
             <div class="header-right">
-                <button type="button" class="filter-btn" onclick="toggleRightDrawer(true)">☰ Окно</button>
                 <span class="model-pill" id="active-model-badge">Gemini 2.5</span>
             </div>
         </div>
@@ -2284,6 +2224,35 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
     </div>
 
+    <!-- Плавающее окно тикета (только тикет, без чата) -->
+    <aside id="ticket-floating-window">
+        <div class="tfw-header">
+            <div>
+                <div class="tfw-title">Тикет</div>
+                <div class="tfw-subtitle" id="tfw-subtitle">Переписка с администратором</div>
+            </div>
+            <button type="button" class="drawer-close-btn" onclick="toggleTicketFloatingWindow(false)" title="Закрыть окно">✕</button>
+        </div>
+
+        <div class="tfw-meta-bar" id="tfw-meta-bar">
+            <span id="tfw-user-meta">Почта: — • ID: —</span>
+            <span id="tfw-ticket-status-badge" class="status-badge badge-open" style="display:none;">open</span>
+        </div>
+
+        <div class="tfw-body" id="tfw-body">
+            <div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">
+                Напишите сообщение в тикет — бот ответит «Ожидайте ответа», а администратор ответит в этом же окне.
+            </div>
+        </div>
+
+        <div class="tfw-footer">
+            <form id="tfw-form" onsubmit="sendTicketFloatingMessage(event)" style="display:flex; gap:7px; align-items:center;">
+                <input type="text" id="tfw-input" placeholder="Написать в тикет..." autocomplete="off" style="flex:1; min-width:0; background:rgba(255,255,255,0.05); border:1px solid var(--border-color); color:#fff; padding:9px 11px; border-radius:10px; font-size:12.5px; outline:none;" />
+                <button type="submit" class="btn-action" style="min-width:86px; padding:9px 12px; font-size:12px;">Отправить</button>
+            </form>
+        </div>
+    </aside>
+
     <script>
         function getOrCreateDeviceSignals() {
             let devId = localStorage.getItem('rubinov_device_id_v1');
@@ -2315,9 +2284,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             return originalFetch(url, { ...options, headers });
         };
 
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v43') || localStorage.getItem('rubinov_chats_v42') || localStorage.getItem('rubinov_chats_v40') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v43') || localStorage.getItem('rubinov_active_chat_v42') || localStorage.getItem('rubinov_active_chat_v40') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v43') || localStorage.getItem('rubinov_gemini_ver_v42') || localStorage.getItem('rubinov_gemini_ver_v40') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v44') || localStorage.getItem('rubinov_chats_v43') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v44') || localStorage.getItem('rubinov_active_chat_v43') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v44') || localStorage.getItem('rubinov_gemini_ver_v43') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -2334,12 +2303,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let statusDataCache = { requests_used: 0, daily_limit: 50, bonus_requests: 0, unread_tickets: 0 };
         let activeTicketId = null;
         let activeTicketStatus = 'open';
-        let drawerTab = 'chat';
-        let drawerSelectedTicketId = null;
-        let drawerQueueSort = 'queue';
         let adminQueueSort = 'queue';
-        let drawerTicketsCache = [];
         let popoverChatId = null;
+        let currentUserTicketId = null;
 
         const SUPER_ADMIN_EMAIL = "8914rpwtutw@gmail.com".toLowerCase();
 
@@ -2458,264 +2424,178 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (id && chats.length > 1) deleteChat(id);
         }
 
-        function applyUnreadBadges(count) {
+        function applyTicketIndicators(count) {
             const n = Math.max(0, Number(count || 0));
-            const label = n > 0 ? String(n) : '0';
-            ['pill-unread-badge', 'drawer-ticket-badge', 'admin-tab-ticket-badge', 'sidebar-support-badge'].forEach(id => {
-                const el = document.getElementById(id);
-                if (!el) return;
-                el.textContent = label;
-                el.classList.toggle('visible', n > 0);
-            });
-            const aboveDrawer = document.getElementById('drawer-above-ticket-alert');
-            if (aboveDrawer) {
-                aboveDrawer.textContent = `● Новых: ${n}`;
-                aboveDrawer.classList.toggle('visible', n > 0 && myCurrentStatus === 'admin');
-            }
-            const aboveAdmin = document.getElementById('admin-above-ticket-alert');
-            if (aboveAdmin) {
-                aboveAdmin.textContent = `● Ожидают ответа: ${n}`;
-                aboveAdmin.classList.toggle('visible', n > 0 && myCurrentStatus === 'admin');
-            }
-        }
+            const hasUnread = n > 0;
 
-        function toggleRightDrawer(open) {
-            const drawer = document.getElementById('right-drawer');
-            const pill = document.getElementById('drawer-pill-btn');
-            drawer.classList.toggle('open', open);
-            pill.classList.toggle('hidden-pill', open);
-            if (open) {
-                renderDrawerContent();
+            const circleDot = document.getElementById('ticket-circle-red-dot');
+            if (circleDot) {
+                circleDot.classList.toggle('visible', hasUnread && myCurrentStatus !== 'admin');
+            }
+
+            const adminBtnDot = document.getElementById('admin-btn-red-dot');
+            if (adminBtnDot) {
+                adminBtnDot.classList.toggle('visible', hasUnread && myCurrentStatus === 'admin');
+            }
+
+            const adminTabDot = document.getElementById('admin-tab-red-dot');
+            if (adminTabDot) {
+                adminTabDot.classList.toggle('visible', hasUnread && myCurrentStatus === 'admin');
+            }
+
+            const adminBadge = document.getElementById('admin-tab-ticket-badge');
+            if (adminBadge) {
+                adminBadge.textContent = String(n);
+                adminBadge.classList.toggle('visible', hasUnread && myCurrentStatus === 'admin');
             }
         }
 
-        function switchDrawerTab(tab) {
-            drawerTab = tab;
-            drawerSelectedTicketId = null;
-            document.getElementById('dtab-chat').classList.toggle('active', tab === 'chat');
-            document.getElementById('dtab-tickets').classList.toggle('active', tab === 'tickets');
-            document.getElementById('drawer-back-btn').style.display = 'none';
-            renderDrawerContent();
-        }
-
-        function drawerBackToTickets() {
-            drawerSelectedTicketId = null;
-            document.getElementById('drawer-back-btn').style.display = 'none';
-            renderDrawerContent();
-        }
-
-        function setDrawerQueueSort(sortMode) {
-            drawerQueueSort = sortMode;
-            document.getElementById('qsort-queue').classList.toggle('active', sortMode === 'queue');
-            document.getElementById('qsort-latest').classList.toggle('active', sortMode === 'latest');
-            drawerTicketsCache = [];
-            renderDrawerContent();
-        }
-
-        function insertDrawerMacro(text) {
-            const inp = document.getElementById('drawer-input');
-            inp.value = text;
-            inp.focus();
-        }
-
-        async function clearCurrentChat() {
-            const activeChat = chats.find(c => c.id === currentChatId);
-            if (!activeChat) return;
-            activeChat.messages = [];
-            activeChat.name = 'Новый диалог';
-            activeChat.unread = false;
-            saveState();
-            fetch(`/api/chats/${activeChat.id}/clear`, { method: 'POST' }).catch(() => {});
-            showToast('Чат очищен');
-            if (drawerTab === 'chat') renderDrawerContent();
-        }
-
-        async function renderDrawerContent() {
-            const bodyEl = document.getElementById('drawer-body');
-            const statusLine = document.getElementById('drawer-status-line');
-            const inputEl = document.getElementById('drawer-input');
-            const sendBtn = document.getElementById('drawer-send-btn');
-            const queueBar = document.getElementById('drawer-queue-bar');
-            const macrosEl = document.getElementById('drawer-quick-macros');
-
-            if (drawerTab === 'chat') {
-                queueBar.classList.remove('visible');
-                macrosEl.classList.remove('visible');
-                const activeChat = chats.find(c => c.id === currentChatId);
-                statusLine.textContent = `Чат: ${sanitizeChatName(activeChat ? activeChat.name : 'Новый диалог')}`;
-                inputEl.placeholder = 'Быстрый вопрос в чат...';
-                sendBtn.textContent = 'Спросить';
-
-                const msgs = (activeChat && activeChat.messages) ? activeChat.messages.slice(-12) : [];
-                if (msgs.length === 0) {
-                    bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; padding:24px 8px;">Сообщений пока нет. Напишите ниже, чтобы начать диалог.</div>';
-                    return;
-                }
-                bodyEl.innerHTML = msgs.map(m => `
-                    <div class="drawer-msg-card ${m.role === 'user' ? 'user' : ''}">
-                        <div class="drawer-msg-role">${m.role === 'user' ? 'Вы' : 'Rubinov AI'}</div>
-                        <div>${escapeHtml(stripColorTagsForStream(m.text || '')).slice(0, 500)}</div>
-                    </div>
-                `).join('');
-                bodyEl.scrollTop = bodyEl.scrollHeight;
-                return;
+        function toggleTicketFloatingWindow(forceOpen) {
+            const shouldOpen = typeof forceOpen === 'boolean'
+                ? forceOpen
+                : !document.body.classList.contains('ticket-window-open');
+            document.body.classList.toggle('ticket-window-open', shouldOpen);
+            if (shouldOpen) {
+                loadFloatingTicketChat();
             }
+        }
+
+        async function loadFloatingTicketChat() {
+            const bodyEl = document.getElementById('tfw-body');
+            const userMetaEl = document.getElementById('tfw-user-meta');
+            const badgeEl = document.getElementById('tfw-ticket-status-badge');
 
             if (!windowCurrentUserEmail) {
-                queueBar.classList.remove('visible');
-                macrosEl.classList.remove('visible');
-                statusLine.textContent = 'Требуется вход через Google';
-                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; padding:12px;">Войдите через Google, чтобы просматривать и создавать тикеты.</div>';
+                userMetaEl.textContent = 'Войдите через Google';
+                badgeEl.style.display = 'none';
+                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">Войдите через Google, чтобы открыть тикет.</div>';
                 return;
             }
-
-            if (drawerSelectedTicketId) {
-                queueBar.classList.remove('visible');
-                macrosEl.classList.toggle('visible', myCurrentStatus === 'admin');
-                document.getElementById('drawer-back-btn').style.display = 'inline-block';
-                statusLine.textContent = `Тикет #${drawerSelectedTicketId}`;
-                inputEl.placeholder = 'Написать ответ в тикет...';
-                sendBtn.textContent = 'Ответить';
-                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px;">Загрузка переписки...</div>';
-
-                try {
-                    const res = await fetch(`/api/tickets/${drawerSelectedTicketId}`);
-                    if (!res.ok) {
-                        bodyEl.innerHTML = '<div style="color:#ffffff; font-size:12px;">Не удалось загрузить тикет.</div>';
-                        return;
-                    }
-                    const data = await res.json();
-                    const st = data.ticket.status || 'open';
-                    const topHtml = `
-                        <div style="display:flex; justify-content:space-between; align-items:center; gap:6px; margin-bottom:4px;">
-                            <span class="status-badge badge-${st}">${st}</span>
-                            <button type="button" class="filter-btn" style="padding:4px 8px; font-size:10.5px;" onclick="drawerToggleTicketStatus(${drawerSelectedTicketId}, '${st}')">${st === 'open' ? 'Закрыть и стереть чат' : 'Открыть снова'}</button>
-                        </div>
-                    `;
-                    const msgsHtml = (data.messages || []).map(m => `
-                        <div class="ticket-bubble ${m.sender_role === 'admin' ? 'admin-msg' : ''}">
-                            <div class="ticket-bubble-meta">
-                                <span><b>${escapeHtml(m.sender)}</b></span>
-                                <span>${escapeHtml((m.created_at || '').slice(0, 16))}</span>
-                            </div>
-                            <div>${escapeHtml(m.message)}</div>
-                        </div>
-                    `).join('');
-                    bodyEl.innerHTML = topHtml + `<div class="ticket-thread">${msgsHtml || '<div style="color:var(--text-muted);">Переписка пуста или очищена после закрытия.</div>'}</div>`;
-                    bodyEl.scrollTop = bodyEl.scrollHeight;
-                    checkUserStatusRealtime();
-                } catch (e) {
-                    bodyEl.innerHTML = '<div style="color:#ffffff; font-size:12px;">Ошибка сети.</div>';
-                }
-                return;
-            }
-
-            macrosEl.classList.remove('visible');
-            queueBar.classList.toggle('visible', myCurrentStatus === 'admin');
-            statusLine.textContent = myCurrentStatus === 'admin' ? 'Очередь тикетов (Админ)' : 'Мои тикеты';
-            inputEl.placeholder = 'Новый тикет: опишите вопрос...';
-            sendBtn.textContent = 'Создать';
 
             try {
-                const endpoint = myCurrentStatus === 'admin'
-                    ? `/api/admin/tickets?sort=${encodeURIComponent(drawerQueueSort)}`
-                    : '/api/tickets/my';
-                const res = await fetch(endpoint);
-                const data = await res.json();
-                drawerTicketsCache = data.tickets || [];
-                const q = (document.getElementById('drawer-ticket-search')?.value || '').trim().toLowerCase();
-                const list = q
-                    ? drawerTicketsCache.filter(t =>
-                        String(t.id).includes(q) ||
-                        (t.user_email || '').toLowerCase().includes(q) ||
-                        (t.message || '').toLowerCase().includes(q)
-                    )
-                    : drawerTicketsCache;
+                if (myCurrentStatus === 'admin') {
+                    const res = await fetch('/api/admin/tickets?sort=queue');
+                    if (!res.ok) return;
+                    const data = await res.json();
+                    const tickets = data.tickets || [];
+                    const first = tickets[0];
+                    if (!first) {
+                        userMetaEl.textContent = `Админ • ${windowCurrentUserEmail}`;
+                        badgeEl.style.display = 'none';
+                        bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0;">Тикетов пока нет. Откройте «Админ-панель → Тикеты» для работы с очередью.</div>';
+                        return;
+                    }
+                    userMetaEl.textContent = `Тикет #${first.id} • ${first.user_email}`;
+                    badgeEl.style.display = 'inline-block';
+                    badgeEl.textContent = first.status;
+                    badgeEl.className = `status-badge badge-${first.status}`;
 
-                if (list.length === 0) {
-                    bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; padding:12px;">Тикетов пока нет. Напишите текст ниже, чтобы создать обращение.</div>';
+                    const detRes = await fetch(`/api/tickets/${first.id}`);
+                    const detData = detRes.ok ? await detRes.json() : { messages: [] };
+                    const msgs = detData.messages || [];
+                    bodyEl.innerHTML = msgs.map(m => {
+                        const cls = m.sender_role === 'admin' ? 'admin' : (m.sender_role === 'bot' ? 'bot' : 'mine');
+                        return `
+                            <div class="tg-bubble ${cls}">
+                                <div class="tg-meta">ID #${m.id || 0} • ${escapeHtml(m.sender)}</div>
+                                <div>${escapeHtml(m.message)}</div>
+                            </div>
+                        `;
+                    }).join('');
+                    bodyEl.scrollTop = bodyEl.scrollHeight;
                     return;
                 }
-                bodyEl.innerHTML = list.map((t, idx) => `
-                    <div class="ticket-card ${(t.unread_count || 0) > 0 ? 'has-unread' : ''}" style="margin-bottom:0;" onclick="drawerOpenTicket(${t.id})">
-                        <div class="ticket-header">
-                            <span><b>#${t.id}</b>${myCurrentStatus === 'admin' ? ` • поз. ${idx + 1}` : ''}${t.user_email ? ' • ' + escapeHtml(t.user_email) : ''}</span>
-                            <div style="display:flex; align-items:center; gap:5px;">
-                                ${(t.unread_count || 0) > 0 ? `<span class="red-alert-badge visible">${t.unread_count}</span>` : ''}
-                                <span class="status-badge badge-${t.status}">${t.status}</span>
+
+                await fetch('/api/tickets/my/mark-read', { method: 'POST' }).catch(() => {});
+                const res = await fetch('/api/tickets/my');
+                if (!res.ok) return;
+                const data = await res.json();
+                const tickets = data.tickets || [];
+                const active = tickets.find(t => t.status === 'open') || tickets[0] || null;
+
+                if (!active) {
+                    currentUserTicketId = null;
+                    userMetaEl.textContent = `Почта: ${windowCurrentUserEmail} • ID: новый`;
+                    badgeEl.style.display = 'none';
+                    bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">Напишите сообщение ниже — система ответит «Ожидайте ответа», а администратор ответит в этом чате.</div>';
+                    checkUserStatusRealtime();
+                    return;
+                }
+
+                currentUserTicketId = active.id;
+                userMetaEl.textContent = `Почта: ${active.user_email} • Тикет #${active.id}`;
+                badgeEl.style.display = 'inline-block';
+                badgeEl.textContent = active.status;
+                badgeEl.className = `status-badge badge-${active.status}`;
+
+                const msgs = active.messages || [];
+                if (!msgs.length) {
+                    bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0;">Сообщений пока нет.</div>';
+                } else {
+                    bodyEl.innerHTML = msgs.map(m => {
+                        const isMine = m.sender_role === 'user';
+                        const isBot = m.sender_role === 'bot';
+                        const cls = isMine ? 'mine' : (isBot ? 'bot' : 'admin');
+                        const roleLabel = isMine ? 'Вы' : (isBot ? 'Бот' : 'Админ');
+                        return `
+                            <div class="tg-bubble ${cls}">
+                                <div class="tg-meta">${roleLabel} • ID #${m.id || 0} • ${escapeHtml(m.sender)}</div>
+                                <div>${escapeHtml(m.message)}</div>
                             </div>
-                        </div>
-                        <div class="ticket-msg">${escapeHtml(t.message)}</div>
-                    </div>
-                `).join('');
-            } catch (e) {
-                bodyEl.innerHTML = '<div style="color:#ffffff; font-size:12px;">Ошибка загрузки тикетов.</div>';
-            }
-        }
-
-        function drawerOpenTicket(ticketId) {
-            drawerSelectedTicketId = ticketId;
-            document.getElementById('drawer-back-btn').style.display = 'inline-block';
-            renderDrawerContent();
-        }
-
-        async function drawerToggleTicketStatus(ticketId, currentSt) {
-            const nextSt = currentSt === 'open' ? 'closed' : 'open';
-            const res = await fetch(`/api/tickets/${ticketId}/reply`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ status: nextSt })
-            });
-            if (res.ok) {
-                showToast(nextSt === 'closed' ? 'Заявка закрыта, переписка стёрта' : 'Тикет открыт');
-                renderDrawerContent();
+                        `;
+                    }).join('');
+                }
+                bodyEl.scrollTop = bodyEl.scrollHeight;
                 checkUserStatusRealtime();
+            } catch (e) {
+                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0;">Ошибка загрузки тикета.</div>';
             }
         }
 
-        async function handleDrawerSubmit(e) {
+        async function sendTicketFloatingMessage(e) {
             e.preventDefault();
-            const input = document.getElementById('drawer-input');
-            const text = input.value.trim();
-            if (!text) return;
-
-            if (drawerTab === 'chat') {
-                input.value = '';
-                document.getElementById('prompt-input').value = text;
-                handleActionButton();
-                setTimeout(() => renderDrawerContent(), 400);
-                return;
-            }
-
             if (!windowCurrentUserEmail) {
                 alert('Войдите через Google.');
                 return;
             }
+            const input = document.getElementById('tfw-input');
+            const text = (input.value || '').trim();
+            if (!text) return;
 
-            if (drawerSelectedTicketId) {
-                const res = await fetch(`/api/tickets/${drawerSelectedTicketId}/reply`, {
+            if (myCurrentStatus === 'admin') {
+                const res = await fetch('/api/admin/tickets?sort=queue');
+                const data = res.ok ? await res.json() : { tickets: [] };
+                const first = (data.tickets || [])[0];
+                if (!first) return;
+                const rep = await fetch(`/api/tickets/${first.id}/reply`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ message: text })
                 });
-                if (res.ok) {
+                if (rep.ok) {
                     input.value = '';
-                    showToast('Ответ отправлен');
-                    renderDrawerContent();
+                    await loadFloatingTicketChat();
                     checkUserStatusRealtime();
                 }
-            } else {
-                const res = await fetch('/api/tickets/create', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ message: text })
-                });
-                if (res.ok) {
-                    input.value = '';
-                    showToast('Тикет отправлен в очередь');
-                    renderDrawerContent();
-                    checkUserStatusRealtime();
-                }
+                return;
+            }
+
+            const endpoint = currentUserTicketId
+                ? `/api/tickets/${currentUserTicketId}/reply`
+                : '/api/tickets/create';
+
+            const res = await fetch(endpoint, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ message: text })
+            });
+
+            if (res.ok) {
+                const data = await res.json().catch(() => ({}));
+                if (data.ticket_id) currentUserTicketId = data.ticket_id;
+                input.value = '';
+                await loadFloatingTicketChat();
+                checkUserStatusRealtime();
             }
         }
 
@@ -2752,7 +2632,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v43', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v44', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
@@ -2832,8 +2712,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
                             currentChatId = chats[0].id;
                         }
-                        localStorage.setItem('rubinov_chats_v43', JSON.stringify(chats));
-                        localStorage.setItem('rubinov_active_chat_v43', currentChatId);
+                        localStorage.setItem('rubinov_chats_v44', JSON.stringify(chats));
+                        localStorage.setItem('rubinov_active_chat_v44', currentChatId);
                         renderChats();
                     }
                 }
@@ -2857,7 +2737,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     }
                     myCurrentStatus = data.status;
                     updateLimitLabel();
-                    applyUnreadBadges(statusDataCache.unread_tickets);
+                    applyTicketIndicators(statusDataCache.unread_tickets);
                 }
             } catch (e) {}
         }
@@ -2880,8 +2760,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         function saveState() {
             sortChatsList();
-            localStorage.setItem('rubinov_chats_v43', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v43', currentChatId);
+            localStorage.setItem('rubinov_chats_v44', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v44', currentChatId);
             renderChats();
         }
 
@@ -3123,9 +3003,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 card.onclick = () => openTicketDetail(t.id);
                 card.innerHTML = `
                     <div class="ticket-header">
-                        <span><b>#${idx + 1}</b> • Тикет #${t.id} • <b>${escapeHtml(t.user_email)}</b></span>
+                        <span><b>Тикет ID #${t.id}</b> (поз. #${idx + 1}) • Почта: <b>${escapeHtml(t.user_email)}</b></span>
                         <div style="display:flex; align-items:center; gap:6px;">
-                            ${(t.unread_count || 0) > 0 ? `<span class="red-alert-badge visible">${t.unread_count}</span>` : ''}
+                            ${(t.unread_count || 0) > 0 ? `<span class="red-dot-badge visible" title="Новое сообщение от пользователя"></span><span class="red-alert-badge visible">${t.unread_count}</span>` : ''}
                             <span class="status-badge badge-${t.status}">${t.status}</span>
                         </div>
                     </div>
@@ -3135,52 +3015,12 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             });
         }
 
-        function toggleUserSupportModal(show) {
-            const modal = document.getElementById('user-support-modal');
-            if (show) {
-                if (!windowCurrentUserEmail) {
-                    alert('Войдите через Google.');
-                    return;
-                }
-                modal.classList.add('active');
-                loadMyTickets();
-            } else {
-                modal.classList.remove('active');
-            }
-        }
-
-        async function loadMyTickets() {
-            const container = document.getElementById('user-tickets-list');
-            const res = await fetch('/api/tickets/my');
-            const data = await res.json();
-            if (data.tickets.length === 0) {
-                container.innerHTML = '<span style="color:var(--text-muted); font-size:11.5px;">Нет обращений.</span>';
-                return;
-            }
-            container.innerHTML = '';
-            data.tickets.forEach(t => {
-                const item = document.createElement('div');
-                item.className = `ticket-card ${(t.unread_count || 0) > 0 ? 'has-unread' : ''}`;
-                item.onclick = () => openTicketDetail(t.id);
-                item.innerHTML = `
-                    <div class="ticket-header">
-                        <span>Тикет #${t.id}</span>
-                        <div style="display:flex; align-items:center; gap:6px;">
-                            ${(t.unread_count || 0) > 0 ? `<span class="red-alert-badge visible">${t.unread_count}</span>` : ''}
-                            <span class="status-badge badge-${t.status}">${t.status}</span>
-                        </div>
-                    </div>
-                    <div class="ticket-msg">${escapeHtml(t.message)}</div>
-                `;
-                container.appendChild(item);
-            });
-        }
-
         async function openTicketDetail(ticketId) {
             activeTicketId = ticketId;
             const modal = document.getElementById('ticket-detail-modal');
             const bodyEl = document.getElementById('ticket-detail-body');
             document.getElementById('ticket-detail-title').textContent = `Тикет #${ticketId}`;
+            document.getElementById('ticket-detail-sub').textContent = '';
             bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12.5px;">Загрузка переписки...</div>';
             modal.classList.add('active');
 
@@ -3193,17 +3033,18 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 }
                 const data = await res.json();
                 activeTicketStatus = data.ticket.status || 'open';
-                document.getElementById('ticket-detail-title').textContent = `Тикет #${data.ticket.id} — ${data.ticket.user_email}`;
+                document.getElementById('ticket-detail-title').textContent = `Тикет ID #${data.ticket.id}`;
+                document.getElementById('ticket-detail-sub').textContent = `Почта отправителя: ${data.ticket.user_email}`;
 
                 const badge = document.getElementById('ticket-detail-status-badge');
                 badge.textContent = activeTicketStatus;
                 badge.className = `status-badge badge-${activeTicketStatus}`;
 
                 const toggleBtn = document.getElementById('ticket-toggle-status-btn');
-                toggleBtn.textContent = activeTicketStatus === 'open' ? 'Закрыть и стереть чат' : 'Открыть тикет';
+                toggleBtn.textContent = activeTicketStatus === 'open' ? 'Закрыть заявку' : 'Открыть заявку повторно';
 
                 if (!data.messages || data.messages.length === 0) {
-                    bodyEl.innerHTML = '<div style="color:var(--text-muted);">Переписка пуста или очищена при закрытии заявки.</div>';
+                    bodyEl.innerHTML = '<div style="color:var(--text-muted);">Сообщений пока нет.</div>';
                     return;
                 }
 
@@ -3213,9 +3054,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 data.messages.forEach(m => {
                     const b = document.createElement('div');
                     b.className = `ticket-bubble ${m.sender_role === 'admin' ? 'admin-msg' : ''}`;
+                    const roleName = m.sender_role === 'admin' ? 'Админ' : (m.sender_role === 'bot' ? 'Бот' : 'Пользователь');
                     b.innerHTML = `
                         <div class="ticket-bubble-meta">
-                            <span><b>${escapeHtml(m.sender)}</b> (${m.sender_role === 'admin' ? 'Админ' : 'Пользователь'})</span>
+                            <span><b>ID #${m.id || 0}</b> • ${roleName} • <b>${escapeHtml(m.sender)}</b></span>
                             <span>${escapeHtml((m.created_at || '').slice(0, 16))}</span>
                         </div>
                         <div>${escapeHtml(m.message)}</div>
@@ -3225,6 +3067,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 bodyEl.appendChild(thread);
                 bodyEl.scrollTop = bodyEl.scrollHeight;
                 checkUserStatusRealtime();
+                if (myCurrentStatus === 'admin') loadAdminTickets(false);
             } catch (e) {
                 bodyEl.innerHTML = '<div style="color:#ffffff;">Ошибка сети при загрузке тикета.</div>';
             }
@@ -3252,7 +3095,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 showToast('Ответ отправлен');
                 openTicketDetail(activeTicketId);
                 if (myCurrentStatus === 'admin') loadAdminTickets(false);
-                loadMyTickets();
                 checkUserStatusRealtime();
             }
         }
@@ -3266,29 +3108,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 body: JSON.stringify({ status: nextStatus })
             });
             if (res.ok) {
-                showToast(nextStatus === 'closed' ? 'Заявка закрыта, чат очищен' : 'Тикет открыт');
+                showToast(nextStatus === 'closed' ? 'Заявка закрыта' : 'Заявка открыта повторно');
                 openTicketDetail(activeTicketId);
                 if (myCurrentStatus === 'admin') loadAdminTickets(false);
-                loadMyTickets();
                 checkUserStatusRealtime();
-            }
-        }
-
-        async function submitUserTicket(e) {
-            e.preventDefault();
-            const input = document.getElementById('user-ticket-input');
-            const message = input.value.trim();
-            if (!message) return;
-            const res = await fetch('/api/tickets/create', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ message })
-            });
-            if (res.ok) {
-                input.value = '';
-                loadMyTickets();
-                checkUserStatusRealtime();
-                showToast('Обращение отправлено');
             }
         }
 
@@ -3507,8 +3330,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 elapsedSec: elapsedSec
             };
             activeChat.messages.push(msgObj);
-            localStorage.setItem('rubinov_chats_v43', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v43', currentChatId);
+            localStorage.setItem('rubinov_chats_v44', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v44', currentChatId);
 
             renderMessages(activeChat.messages);
 
