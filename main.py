@@ -646,7 +646,6 @@ def index(request: Request):
         </div>
         """
 
-    # Админскую разметку отдаём только авторизованному администратору
     admin_html_block = ADMIN_MODALS_HTML if status == "admin" else ""
 
     rendered_html = (
@@ -1825,7 +1824,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .ticket-bubble.admin-msg { border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.12); }
         .ticket-bubble-meta { font-size: 10.5px; color: var(--text-muted); margin-bottom: 4px; display: flex; justify-content: space-between; }
 
-        /* Основная область */
         #main {
             flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; position: relative;
             height: 100dvh; overflow: hidden; z-index: 1; background-color: #0e0f13;
@@ -2029,7 +2027,6 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div id="sidebar-overlay" onclick="toggleSidebar()"></div>
     <div id="toast-container"><div class="toast" id="toast-msg">Готово</div></div>
 
-    <!-- Меню выбора модели -->
     <div id="model-menu-popover" onclick="event.stopPropagation()">
         <button type="button" class="model-option-card" id="mopt-25" onclick="selectModelVersion('2.5'); closeModelPopover();">
             <div class="model-opt-top">
