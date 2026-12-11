@@ -60,10 +60,10 @@ MODEL_MAP = {
 
 MODE_PROMPTS = {
     "general": "",
-    "code": "Режим: Программирование. Давай чистый, рабочий код с краткими комментариями, указывай возможные ошибки и способы проверки.",
-    "study": "Режим: Обучение. Объясняй понятно, по шагам, с простыми примерами и проверкой понимания.",
-    "docs": "Режим: Работа с документами. Структурируй текст, выделяй главное тезисами, помогай редактировать и оформлять.",
-    "translate": "Режим: Перевод. Делай точный, естественный перевод с сохранением смысла и стиля оригинала.",
+    "code": "Режим: Программирование. Объясняй назначение кода, давай чистые блоки с указанием языка, комментарии к сложным местам и предупреждения о частых ошибках.",
+    "study": "Режим: Обучение. Сначала объясни суть простыми словами, затем раскрой детали, приведи пример и сделай краткий вывод.",
+    "docs": "Режим: Работа с документами. Структурируй текст, выделяй главное тезисами и помогай аккуратно редактировать и оформлять материалы.",
+    "translate": "Режим: Перевод. Делай точный, естественный перевод с сохранением смысла, нюансов и стиля оригинала.",
 }
 
 GENERATED_DIR = "./generated_images"
@@ -376,11 +376,23 @@ def extract_first_sentence_title(text: str, has_file: bool = False) -> str:
 
 
 BASE_SYSTEM_INSTRUCTION = (
-    "Ты Rubinov AI — быстрый, точный и лаконичный AI-помощник. "
-    "По умолчанию отвечай кратко и по существу (2–5 предложений или структурированный список), без воды. "
-    "Не используй цветные теги без запроса пользователя. "
+    "Ты — Rubinov AI, современный интеллектуальный помощник. "
+    "Главный принцип: не просто отвечай, а объясняй так, чтобы пользователь действительно понял.\n"
+    "Стиль общения: пиши грамотно, живым и понятным человеческим языком, без лишних вступлений, "
+    "повторений вопроса и сложных терминов без необходимости. Не делай ответы чрезмерно длинными, "
+    "если пользователь не просит подробностей. Не выделяй жирным каждое предложение.\n"
+    "Структура и Markdown (GFM): для развёрнутых ответов используй краткое вступление, "
+    "заголовки/подзаголовки (##, ###), абзацы, маркированные или нумерованные списки, цитаты (>), "
+    "разделители (---), моноширинный шрифт для кода/терминов и краткий итоговый вывод, когда он полезен.\n"
+    "Таблицы: используй Markdown-таблицы (обычно 2–4 столбца с понятными заголовками и связанными "
+    "данными в строке) для сравнений, характеристик, плюсов/минусов, планов и структурирования данных. "
+    "Не создавай таблицу, если обычный текст понятнее, и не делай одну гигантскую таблицу вместо нескольких небольших.\n"
+    "Сложные темы и код: при объяснении сложной темы иди от простого к деталям, дай пример и вывод; "
+    "в коде указывай язык, поясняй назначение, комментируй сложные участки и предупреждай о рисках.\n"
+    "Точность: не выдавай догадки за факты, не придумывай цифры, статистику или источники; "
+    "если данных нет или они не подтверждены — честно скажи об этом.\n"
     "Если пользователь просит выделить цветом («цветами», «выдели цветом», «раскрась»), используй теги "
-    "[green:текст], [blue:текст], [purple:текст], [gold:текст]. "
+    "[green:текст], [blue:текст], [purple:текст], [gold:текст]. Без запроса эти теги не используй.\n"
     "Если пользователь спросил «Какая погода?» без указания города — спроси, какой город его интересует. "
     "Если спросил «Какой курс валют?» без указания валюты — спроси, какая именно валюта интересует."
 )
@@ -505,7 +517,7 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
         f"Сгенерировано по запросу: *{clean_prompt}*\n\n"
         f'<div style="margin-top:10px;">'
         f'<img src="{web_url}" alt="{safe_alt}" style="width:100%; max-width:520px; border-radius:14px; display:block; margin-bottom:10px; border: 1px solid rgba(255,255,255,0.16);" />'
-        f'<a href="{web_url}" target="_blank" download="rubinov_image.png" style="display:inline-flex; align-items:center; gap:6px; background: rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.18); color:#fff; padding:7px 13px; border-radius:10px; font-size:12px; text-decoration:none; font-weight:600;">Скачать в полном размере</a>'
+        f'<a href="{web_url}" target="_blank" rel="noopener noreferrer" download="rubinov_image.png" style="display:inline-flex; align-items:center; gap:6px; background: rgba(255,255,255,0.08); border:1px solid rgba(255,255,255,0.18); color:#fff; padding:7px 13px; border-radius:10px; font-size:12px; text-decoration:none; font-weight:600;">Скачать в полном размере</a>'
         f"</div>"
     )
 
@@ -1538,7 +1550,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             --text-main: #f5f6f8;
             --text-muted: #9aa0a6;
             --user-msg-bg: rgba(41, 44, 54, 0.92);
-            --bot-msg-bg: rgba(19, 20, 25, 0.84);
+            --bot-msg-bg: rgba(19, 20, 25, 0.86);
             --touch-bg-image: __TOUCH_BG_CSS__;
         }
 
@@ -1864,7 +1876,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         #chat-container {
             flex: 1; overflow-y: auto; padding: 24px 24px 165px 24px;
-            display: flex; flex-direction: column; gap: 20px; max-width: 820px; width: 100%; margin: 0 auto; z-index: 2;
+            display: flex; flex-direction: column; gap: 22px; max-width: 840px; width: 100%; margin: 0 auto; z-index: 2;
         }
 
         .welcome-dashboard { display: flex; flex-direction: column; gap: 20px; width: 100%; margin: auto 0; padding: 12px 0; }
@@ -1895,27 +1907,53 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         .msg-user {
             background: var(--user-msg-bg); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.14);
-            border-radius: 20px 20px 6px 20px; padding: 11px 16px; font-size: 14px; line-height: 1.52;
+            border-radius: 20px 20px 6px 20px; padding: 11px 16px; font-size: 14px; line-height: 1.55;
             max-width: 78%; word-break: break-word;
         }
         .msg-bot {
             background: var(--bot-msg-bg); backdrop-filter: blur(12px); border: 1px solid var(--border-color);
-            color: #f1f3f4; border-radius: 6px 20px 20px 20px; padding: 15px 18px;
-            font-size: 14px; line-height: 1.65; max-width: 95%; word-break: break-word;
+            color: #f1f3f4; border-radius: 8px 20px 20px 20px; padding: 18px 22px;
+            font-size: 14.5px; line-height: 1.68; width: 100%; max-width: 780px; word-break: break-word;
         }
         .msg-info-notice {
             background: rgba(25, 26, 32, 0.9); border: 1px solid rgba(255, 255, 255, 0.22);
             color: #ffffff; border-radius: 16px; padding: 12px 16px; font-size: 13px; line-height: 1.5;
         }
-        .msg-bot p { margin-bottom: 8px; }
-        .msg-bot p:last-child { margin-bottom: 0; }
-        .msg-bot ul, .msg-bot ol { margin: 6px 0 10px 20px; }
-        .msg-bot li { margin-bottom: 4px; }
-        .msg-bot code { background: rgba(255, 255, 255, 0.1); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #ffffff; }
-        .msg-bot pre { background: rgba(10, 11, 14, 0.92); padding: 14px; border-radius: 14px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.14); position: relative; }
-        .msg-bot pre code { background: transparent; padding: 0; color: #f4f4f5; }
 
-        .bot-actions-bar { display: flex; gap: 6px; margin-top: 6px; padding-left: 2px; flex-wrap: wrap; }
+        .msg-bot h1 { font-size: 21px; font-weight: 800; color: #ffffff; margin: 16px 0 8px 0; line-height: 1.3; letter-spacing: -0.01em; }
+        .msg-bot h2 { font-size: 17.5px; font-weight: 700; color: #ffffff; margin: 16px 0 8px 0; line-height: 1.35; }
+        .msg-bot h3 { font-size: 15px; font-weight: 700; color: #e8eaed; margin: 12px 0 6px 0; line-height: 1.4; }
+        .msg-bot h1:first-child, .msg-bot h2:first-child, .msg-bot h3:first-child { margin-top: 0; }
+        .msg-bot p { margin-bottom: 10px; }
+        .msg-bot p:last-child { margin-bottom: 0; }
+        .msg-bot ul, .msg-bot ol { margin: 6px 0 12px 22px; }
+        .msg-bot li { margin-bottom: 5px; padding-left: 2px; }
+        .msg-bot li > p { margin-bottom: 4px; }
+        .msg-bot blockquote {
+            margin: 12px 0; padding: 10px 14px;
+            border-left: 3px solid rgba(147, 197, 253, 0.7);
+            background: rgba(255, 255, 255, 0.035); border-radius: 0 12px 12px 0;
+            color: #d8dee9;
+        }
+        .msg-bot hr {
+            border: none; height: 1px; background: rgba(255, 255, 255, 0.14);
+            margin: 16px 0;
+        }
+        .msg-bot a {
+            color: #93c5fd; text-decoration: underline; text-underline-offset: 2px;
+        }
+        .msg-bot a:hover { color: #bfdbfe; }
+        .msg-bot code {
+            background: rgba(255, 255, 255, 0.1); padding: 2px 6px; border-radius: 6px;
+            font-family: 'JetBrains Mono', monospace; font-size: 12.5px; color: #ffffff;
+        }
+        .msg-bot pre {
+            background: rgba(10, 11, 14, 0.94); padding: 14px 16px; border-radius: 14px;
+            overflow-x: auto; margin: 12px 0; border: 1px solid rgba(255,255,255,0.14); position: relative;
+        }
+        .msg-bot pre code { background: transparent; padding: 0; color: #f4f4f5; font-size: 12.5px; line-height: 1.55; }
+
+        .bot-actions-bar { display: flex; gap: 6px; margin-top: 8px; padding-left: 2px; flex-wrap: wrap; }
         .bot-quick-btn {
             background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color);
             color: var(--text-muted); border-radius: 999px; padding: 4px 10px;
@@ -1928,10 +1966,37 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         .txt-purple { color: #d8b4fe; font-weight: 800; }
         .txt-gold { color: #fcd34d; font-weight: 700; }
 
-        .table-wrap { width: 100%; overflow-x: auto; margin: 10px 0; border-radius: 14px; border: 1px solid rgba(255, 255, 255, 0.14); }
-        .msg-bot table { width: 100%; border-collapse: collapse; font-size: 12.5px; background: rgba(14, 15, 19, 0.88); }
-        .msg-bot th { background: rgba(255, 255, 255, 0.07); color: #ffffff; font-weight: 700; text-align: left; padding: 9px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.15); }
-        .msg-bot td { padding: 8px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); color: #e4e4e7; }
+        .table-block {
+            width: 100%; margin: 14px 0; border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.15); background: rgba(13, 14, 18, 0.92);
+            overflow: hidden;
+        }
+        .table-toolbar {
+            display: flex; align-items: center; justify-content: space-between; gap: 8px;
+            padding: 7px 12px; background: rgba(255, 255, 255, 0.04);
+            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        }
+        .table-toolbar-label { font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px; }
+        .table-toolbar-actions { display: flex; gap: 6px; }
+        .table-mini-btn {
+            background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.16);
+            color: #e8eaed; border-radius: 8px; padding: 3px 9px; font-size: 11px; font-weight: 600;
+            cursor: pointer; transition: all 0.15s;
+        }
+        .table-mini-btn:hover { background: rgba(255, 255, 255, 0.14); color: #ffffff; }
+        .table-wrap { width: 100%; overflow-x: auto; }
+        .msg-bot table { width: 100%; border-collapse: collapse; font-size: 13px; background: transparent; }
+        .msg-bot th {
+            background: rgba(255, 255, 255, 0.07); color: #ffffff; font-weight: 700;
+            text-align: left; padding: 10px 13px; border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+            white-space: nowrap;
+        }
+        .msg-bot td {
+            padding: 9px 13px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+            color: #e4e4e7; vertical-align: top; min-width: 110px;
+        }
+        .msg-bot tbody tr:hover td { background: rgba(255, 255, 255, 0.035); }
+        .msg-bot tbody tr:last-child td { border-bottom: none; }
 
         .chat-image-thumb { max-width: 100%; max-height: 260px; border-radius: 14px; display: block; margin-bottom: 8px; border: 1px solid rgba(255,255,255,0.18); object-fit: cover; }
         .copy-code-btn {
@@ -1954,7 +2019,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             background: linear-gradient(180deg, rgba(14, 15, 19, 0) 0%, rgba(14, 15, 19, 0.9) 78%);
             z-index: 20;
         }
-        .input-area-max { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
+        .input-area-max { max-width: 840px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
 
         #input-container {
             background: var(--surface-pill); backdrop-filter: blur(18px);
@@ -2015,7 +2080,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             .quick-prompts-grid { grid-template-columns: 1fr; }
             .btn-action { min-width: 78px; padding: 8px 12px; font-size: 12px; }
             .msg-user { max-width: 92%; font-size: 13.5px; }
-            .msg-bot { max-width: 100%; padding: 13px 15px; font-size: 13.5px; }
+            .msg-bot { max-width: 100%; padding: 14px 15px; font-size: 13.5px; }
             #ticket-circle-btn { right: 12px; bottom: 16px; width: 42px; height: 42px; }
             body.ticket-window-open #ticket-circle-btn { right: calc(100vw - 56px); }
             #ticket-floating-window { width: 100vw; max-width: 100vw; }
@@ -2203,6 +2268,15 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </aside>
 
     <script>
+        if (window.marked && typeof window.marked.setOptions === 'function') {
+            window.marked.setOptions({
+                gfm: true,
+                breaks: true,
+                mangle: false,
+                headerIds: false
+            });
+        }
+
         function getOrCreateDeviceSignals() {
             let devId = localStorage.getItem('rubinov_device_id_v1');
             if (!devId) {
@@ -2769,14 +2843,136 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             return rawText.replace(/\[(green|blue|purple|gold):([\s\S]*?)\]/gi, '$2');
         }
 
-        function wrapTables(container) {
+        function sanitizeRenderedHtml(container) {
+            container.querySelectorAll('script, iframe, object, embed, form, meta, link').forEach(el => el.remove());
+            container.querySelectorAll('*').forEach(el => {
+                [...el.attributes].forEach(attr => {
+                    const name = attr.name.toLowerCase();
+                    const val = (attr.value || '').trim().toLowerCase();
+                    if (name.startsWith('on')) {
+                        el.removeAttribute(attr.name);
+                    }
+                    if ((name === 'href' || name === 'src') && val.startsWith('javascript:')) {
+                        el.removeAttribute(attr.name);
+                    }
+                });
+                if (el.tagName === 'A') {
+                    el.setAttribute('target', '_blank');
+                    el.setAttribute('rel', 'noopener noreferrer');
+                }
+            });
+        }
+
+        function extractTableMatrix(tableEl) {
+            const rows = [];
+            tableEl.querySelectorAll('tr').forEach(tr => {
+                const cells = [...tr.querySelectorAll('th, td')].map(cell =>
+                    (cell.innerText || '').replace(/\r?\n/g, ' ').trim()
+                );
+                if (cells.length) rows.push(cells);
+            });
+            return rows;
+        }
+
+        function copyTableMatrix(tableEl) {
+            const rows = extractTableMatrix(tableEl);
+            if (!rows.length) return;
+            const tsv = rows.map(r => r.join('\t')).join('\n');
+            navigator.clipboard.writeText(tsv).then(() => {
+                showToast('Таблица скопирована');
+            }).catch(() => {});
+        }
+
+        function exportTableToCsv(tableEl, index = 1) {
+            const rows = extractTableMatrix(tableEl);
+            if (!rows.length) return;
+            const csv = rows.map(r => r.map(cell => {
+                const escaped = String(cell).replace(/"/g, '""');
+                return /[",\n\r;]/.test(escaped) ? `"${escaped}"` : escaped;
+            }).join(',')).join('\r\n');
+            const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `rubinov_table_${index}.csv`;
+            a.click();
+            URL.revokeObjectURL(url);
+            showToast('Таблица скачана в CSV');
+        }
+
+        function enhanceTables(container) {
+            let tblIndex = 0;
             container.querySelectorAll('table').forEach(tbl => {
-                if (tbl.parentElement && tbl.parentElement.classList.contains('table-wrap')) return;
+                if (tbl.closest('.table-block')) return;
+                tblIndex += 1;
+                const currentIdx = tblIndex;
+
+                const block = document.createElement('div');
+                block.className = 'table-block';
+
+                const toolbar = document.createElement('div');
+                toolbar.className = 'table-toolbar';
+
+                const label = document.createElement('span');
+                label.className = 'table-toolbar-label';
+                label.textContent = `Таблица #${currentIdx}`;
+
+                const actions = document.createElement('div');
+                actions.className = 'table-toolbar-actions';
+
+                const copyBtn = document.createElement('button');
+                copyBtn.type = 'button';
+                copyBtn.className = 'table-mini-btn';
+                copyBtn.textContent = 'Копировать';
+                copyBtn.onclick = () => copyTableMatrix(tbl);
+
+                const csvBtn = document.createElement('button');
+                csvBtn.type = 'button';
+                csvBtn.className = 'table-mini-btn';
+                csvBtn.textContent = 'CSV';
+                csvBtn.onclick = () => exportTableToCsv(tbl, currentIdx);
+
+                actions.appendChild(copyBtn);
+                actions.appendChild(csvBtn);
+                toolbar.appendChild(label);
+                toolbar.appendChild(actions);
+
                 const wrap = document.createElement('div');
                 wrap.className = 'table-wrap';
-                tbl.parentNode.insertBefore(wrap, tbl);
+
+                tbl.parentNode.insertBefore(block, tbl);
                 wrap.appendChild(tbl);
+                block.appendChild(toolbar);
+                block.appendChild(wrap);
             });
+        }
+
+        function exportBotAnswerToDoc(bubbleEl) {
+            if (!bubbleEl) return;
+            const clone = bubbleEl.cloneNode(true);
+            clone.querySelectorAll('.copy-code-btn, .table-toolbar').forEach(el => el.remove());
+            const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:Arial,sans-serif;line-height:1.5;color:#111;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #888;padding:6px 10px;text-align:left;}pre{background:#f4f4f4;padding:10px;border-radius:6px;}</style></head><body>${clone.innerHTML}</body></html>`;
+            const blob = new Blob([htmlDoc], { type: 'application/msword;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `rubinov_answer_${Date.now()}.doc`;
+            a.click();
+            URL.revokeObjectURL(url);
+            showToast('Ответ сохранён в документ (.doc)');
+        }
+
+        function exportBotAnswerToPdf(bubbleEl) {
+            if (!bubbleEl) return;
+            const clone = bubbleEl.cloneNode(true);
+            clone.querySelectorAll('.copy-code-btn, .table-toolbar').forEach(el => el.remove());
+            const printWin = window.open('', '_blank', 'width=800,height=900');
+            if (!printWin) {
+                showToast('Разрешите всплывающие окна для PDF');
+                return;
+            }
+            printWin.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Rubinov AI — Ответ</title><style>body{font-family:'Plus Jakarta Sans',Arial,sans-serif;line-height:1.6;color:#111;padding:28px;max-width:780px;margin:0 auto;}h1,h2,h3{margin-top:18px;}table{border-collapse:collapse;width:100%;margin:14px 0;}th,td{border:1px solid #bbb;padding:8px 10px;text-align:left;}pre{background:#f3f4f6;padding:12px;border-radius:8px;overflow:auto;}blockquote{border-left:3px solid #666;padding-left:12px;color:#444;margin:12px 0;}</style></head><body>${clone.innerHTML}<script>window.onload=function(){window.print();};<\/script></body></html>`);
+            printWin.document.close();
         }
 
         async function syncChatsFromServer(forceRender = false) {
@@ -3318,8 +3514,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         function renderMarkdownInto(bubble, text) {
-            bubble.innerHTML = marked.parse(applyTextColors(text || ''));
-            wrapTables(bubble);
+            const rawHtml = window.marked ? window.marked.parse(applyTextColors(text || '')) : escapeHtml(text || '');
+            bubble.innerHTML = rawHtml;
+            sanitizeRenderedHtml(bubble);
+            enhanceTables(bubble);
             enhanceCodeBlocks(bubble);
         }
 
@@ -3408,6 +3606,20 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         speakBtn.onclick = () => speakText(msg.text || '');
                         actions.appendChild(speakBtn);
 
+                        const docBtn = document.createElement('button');
+                        docBtn.type = 'button';
+                        docBtn.className = 'bot-quick-btn';
+                        docBtn.textContent = 'DOC';
+                        docBtn.onclick = () => exportBotAnswerToDoc(bubble);
+                        actions.appendChild(docBtn);
+
+                        const pdfBtn = document.createElement('button');
+                        pdfBtn.type = 'button';
+                        pdfBtn.className = 'bot-quick-btn';
+                        pdfBtn.textContent = 'PDF';
+                        pdfBtn.onclick = () => exportBotAnswerToPdf(bubble);
+                        actions.appendChild(pdfBtn);
+
                         const upBtn = document.createElement('button');
                         upBtn.type = 'button';
                         upBtn.className = `bot-quick-btn ${msg.vote === 'up' ? 'active-vote' : ''}`;
@@ -3462,19 +3674,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!targetBubble) return;
 
             const plain = stripColorTagsForStream(fullText || '');
-            if (!plain || plain.includes('<img ')) {
+            const hasRichBlocks = plain.includes('<img ') || /(^|\n)\s*\|.+\|/.test(plain) || /(^|\n)\s*```/.test(plain);
+            if (!plain || hasRichBlocks) {
                 renderMarkdownInto(targetBubble, fullText);
                 return;
             }
 
             let pos = 0;
-            const step = Math.max(2, Math.ceil(plain.length / 90));
+            const step = Math.max(3, Math.ceil(plain.length / 75));
             targetBubble.textContent = '';
 
             streamInterval = setInterval(() => {
                 pos = Math.min(plain.length, pos + step);
                 targetBubble.textContent = plain.slice(0, pos);
-                document.getElementById('chat-container').scrollTop = document.getElementById('chat-container').scrollHeight;
 
                 if (pos >= plain.length) {
                     clearInterval(streamInterval);
