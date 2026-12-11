@@ -25,7 +25,7 @@ app = FastAPI(title="Rubinov AI")
 app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["*"])
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v7"),
+    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v8"),
     https_only=True,
     same_site="lax",
     max_age=60 * 60 * 24 * 30,
@@ -79,7 +79,7 @@ def _load_touch_bg_css_value() -> str:
             with open(p, "rb") as f:
                 b64 = base64.b64encode(f.read()).decode("ascii")
             return f'url("data:image/jpeg;base64,{b64}")'
-    return "radial-gradient(circle at 50% 35%, rgba(56, 78, 120, 0.35), rgba(8, 10, 16, 0.95))"
+    return "radial-gradient(circle at 50% 25%, rgba(66, 99, 235, 0.14), rgba(14, 14, 18, 0.98))"
 
 
 db_pool: Optional[pool.ThreadedConnectionPool] = None
@@ -359,7 +359,7 @@ def extract_first_sentence_title(text: str, has_file: bool = False) -> str:
 
 
 BASE_SYSTEM_INSTRUCTION = (
-    "Ты Rubinov AI — быстрый, точный и лаконичный ассистент. "
+    "Ты Rubinov AI — быстрый, точный и лаконичный ассистент в стиле современного AI-интерфейса. "
     "По умолчанию отвечай кратко и по существу (2–5 предложений или короткий список), без воды. "
     "Не используй цветные теги без запроса пользователя. "
     "Если пользователь просит выделить цветом («цветами», «выдели цветом», «раскрась»), используй теги "
@@ -611,6 +611,7 @@ def index(request: Request):
     user_email = request.session.get("user_email")
     status = get_user_status(user_email, request)
     touch_bg_css = _load_touch_bg_css_value()
+    body_role_class = "role-admin" if status == "admin" else "role-user"
 
     if status == "banned":
         auth_block = """
@@ -654,6 +655,7 @@ def index(request: Request):
         HTML_TEMPLATE
         .replace("USER_AUTH_BLOCK", auth_block)
         .replace("__TOUCH_BG_CSS__", touch_bg_css)
+        .replace("__BODY_ROLE_CLASS__", body_role_class)
     )
     return HTMLResponse(content=rendered_html)
 
@@ -997,38 +999,6 @@ async def create_ticket(request: Request):
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                SELECT id FROM tickets
-                WHERE user_email = %s AND status = 'open'
-                ORDER BY updated_at DESC
-                LIMIT 1
-                """,
-                (user_email,),
-            )
-            existing = cursor.fetchone()
-            if existing:
-                ticket_id = existing[0]
-                cursor.execute(
-                    "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'user', %s)",
-                    (ticket_id, user_email, message),
-                )
-                cursor.execute(
-                    "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, 'Rubinov Bot', 'bot', 'Ожидайте ответа')",
-                    (ticket_id,),
-                )
-                cursor.execute(
-                    """
-                    UPDATE tickets
-                    SET message = %s,
-                        unread_for_admin = COALESCE(unread_for_admin, 0) + 1,
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id = %s
-                    """,
-                    (message, ticket_id),
-                )
-                return {"success": True, "ticket_id": ticket_id}
-
-            cursor.execute(
-                """
                 INSERT INTO tickets (user_email, message, status, unread_for_admin, unread_for_user)
                 VALUES (%s, %s, 'open', 1, 0)
                 RETURNING id
@@ -1059,7 +1029,7 @@ def get_my_tickets(request: Request):
                 SELECT id, user_email, message, status, unread_for_user, created_at
                 FROM tickets
                 WHERE user_email = %s
-                ORDER BY CASE WHEN status = 'open' THEN 0 ELSE 1 END, updated_at DESC
+                ORDER BY id DESC
                 """,
                 (user_email,),
             )
@@ -1128,8 +1098,6 @@ def get_ticket_detail(ticket_id: int, request: Request):
                 cursor.execute("UPDATE tickets SET unread_for_admin = 0 WHERE id = %s", (ticket_id,))
             elif t_row[1].lower() == user_email:
                 cursor.execute("UPDATE tickets SET unread_for_user = 0 WHERE id = %s", (ticket_id,))
-                if is_admin:
-                    cursor.execute("UPDATE tickets SET unread_for_admin = 0 WHERE id = %s", (ticket_id,))
 
             cursor.execute(
                 "SELECT id, sender, sender_role, message, created_at FROM ticket_messages WHERE ticket_id = %s ORDER BY id ASC",
@@ -1179,7 +1147,6 @@ async def reply_ticket(ticket_id: int, request: Request):
     body = await request.json()
     message = (body.get("message") or "").strip()
     new_status = body.get("status")
-    as_user = bool(body.get("as_user", False))
 
     if message:
         enforce_ticket_antispam(user_email, message)
@@ -1194,7 +1161,7 @@ async def reply_ticket(ticket_id: int, request: Request):
                 raise HTTPException(status_code=403, detail="Доступ запрещён.")
 
             if message:
-                if is_admin and not as_user:
+                if is_admin and t_row[1].lower() != user_email:
                     cursor.execute(
                         "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'admin', %s)",
                         (ticket_id, user_email, message),
@@ -1211,6 +1178,8 @@ async def reply_ticket(ticket_id: int, request: Request):
                         (message, ticket_id),
                     )
                 else:
+                    if t_row[2] == "closed":
+                        raise HTTPException(status_code=400, detail="Этот тикет закрыт. Создайте новый тикет.")
                     cursor.execute(
                         "INSERT INTO ticket_messages (ticket_id, sender, sender_role, message) VALUES (%s, %s, 'user', %s)",
                         (ticket_id, user_email, message),
@@ -1223,7 +1192,6 @@ async def reply_ticket(ticket_id: int, request: Request):
                         """
                         UPDATE tickets
                         SET message = %s,
-                            status = 'open',
                             unread_for_admin = COALESCE(unread_for_admin, 0) + 1,
                             updated_at = CURRENT_TIMESTAMP
                         WHERE id = %s
@@ -1428,14 +1396,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <style>
         :root {
-            --bg-main: #060607;
-            --bg-sidebar: rgba(11, 11, 13, 0.88);
-            --border-color: rgba(255, 255, 255, 0.16);
-            --border-strong: rgba(255, 255, 255, 0.30);
-            --text-main: #ffffff;
-            --text-muted: #a1a1aa;
-            --user-msg-bg: rgba(255, 255, 255, 0.16);
-            --bot-msg-bg: rgba(12, 12, 15, 0.80);
+            --bg-main: #0d0e11;
+            --bg-sidebar: rgba(16, 17, 21, 0.94);
+            --surface-pill: rgba(27, 28, 34, 0.94);
+            --surface-card: rgba(24, 25, 30, 0.84);
+            --border-color: rgba(255, 255, 255, 0.13);
+            --border-strong: rgba(255, 255, 255, 0.28);
+            --text-main: #f5f6f8;
+            --text-muted: #9aa0a6;
+            --user-msg-bg: rgba(41, 44, 54, 0.92);
+            --bot-msg-bg: rgba(19, 20, 25, 0.84);
             --touch-bg-image: __TOUCH_BG_CSS__;
         }
 
@@ -1445,623 +1415,514 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         ::-webkit-scrollbar { width: 4px; height: 4px; }
         ::-webkit-scrollbar-track { background: transparent; }
-        ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.2); border-radius: 20px; }
+        ::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.18); border-radius: 20px; }
+
+        /* У админа полностью скрываем кругляш и плавающее окно тикетов */
+        body.role-admin #ticket-circle-btn,
+        body.role-admin #ticket-floating-window {
+            display: none !important;
+        }
 
         #sidebar-overlay {
             display: none; position: fixed; inset: 0;
-            background: rgba(0, 0, 0, 0.78); backdrop-filter: blur(8px); z-index: 40;
+            background: rgba(0, 0, 0, 0.72); backdrop-filter: blur(8px); z-index: 40;
         }
         #sidebar-overlay.active { display: block; }
 
         #sidebar {
-            width: 270px; min-width: 270px; background: var(--bg-sidebar);
-            backdrop-filter: blur(14px);
+            width: 274px; min-width: 274px; background: var(--bg-sidebar);
+            backdrop-filter: blur(18px);
             border-right: 1px solid var(--border-color); display: flex; flex-direction: column;
-            padding: 18px 12px; z-index: 50; height: 100dvh; position: relative;
-            transition: transform 0.28s cubic-bezier(0.16, 1, 0.3, 1), margin-left 0.28s cubic-bezier(0.16, 1, 0.3, 1);
-            box-shadow: 20px 0 50px rgba(0, 0, 0, 0.75);
+            padding: 16px 12px; z-index: 50; height: 100dvh; position: relative;
+            transition: transform 0.26s cubic-bezier(0.16, 1, 0.3, 1), margin-left 0.26s cubic-bezier(0.16, 1, 0.3, 1);
         }
-        body.sidebar-collapsed #sidebar { margin-left: -270px; }
+        body.sidebar-collapsed #sidebar { margin-left: -274px; }
 
-        .brand { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 16px; padding: 0 4px; }
+        .brand { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 14px; padding: 0 4px; }
         .brand-left { display: flex; align-items: center; gap: 10px; }
-        .brand-logo-svg { width: 32px; height: 32px; filter: drop-shadow(0 0 10px rgba(255, 255, 255, 0.18)); flex-shrink: 0; }
-        .brand h2 { font-size: 16.5px; font-weight: 800; color: #ffffff; letter-spacing: -0.2px; }
+        .brand-logo-svg { width: 30px; height: 30px; flex-shrink: 0; }
+        .brand h2 { font-size: 16px; font-weight: 800; color: #ffffff; letter-spacing: -0.2px; }
         .engine-chip {
             font-size: 9.5px; font-weight: 800; text-transform: uppercase; letter-spacing: 0.7px;
-            padding: 3px 8px; border-radius: 8px; background: rgba(255, 255, 255, 0.06); color: #ffffff;
+            padding: 3px 8px; border-radius: 999px; background: rgba(255, 255, 255, 0.06); color: #e8eaed;
             border: 1px solid var(--border-color);
         }
 
         .btn-new-chat {
-            background: #ffffff; color: #09090b; border: 1px solid #ffffff; padding: 11px 14px;
-            border-radius: 12px; font-size: 12.5px; font-weight: 800; cursor: pointer;
+            background: #e8eaed; color: #111318; border: none; padding: 10px 14px;
+            border-radius: 999px; font-size: 12.5px; font-weight: 700; cursor: pointer;
             display: flex; align-items: center; justify-content: center; gap: 7px; margin-bottom: 10px;
-            transition: transform 0.18s, background 0.18s;
+            transition: transform 0.16s, background 0.16s;
         }
-        .btn-new-chat:hover { transform: translateY(-1px); background: #e4e4e7; }
+        .btn-new-chat:hover { transform: translateY(-1px); background: #ffffff; }
 
         .sidebar-quick-actions { display: grid; grid-template-columns: 1fr; gap: 6px; margin-bottom: 14px; }
         .btn-side-action {
             position: relative;
-            background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color); color: #ffffff;
-            padding: 8px; border-radius: 10px; font-size: 11px; font-weight: 600; cursor: pointer;
-            display: flex; align-items: center; justify-content: center; gap: 5px; transition: all 0.18s;
+            background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color); color: #e8eaed;
+            padding: 8px 10px; border-radius: 12px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+            display: flex; align-items: center; justify-content: center; gap: 6px; transition: all 0.16s;
         }
-        .btn-side-action:hover { background: rgba(255, 255, 255, 0.1); border-color: var(--border-strong); }
-        .btn-side-vip { border-color: rgba(255, 255, 255, 0.24); background: rgba(255, 255, 255, 0.06); color: #ffffff; }
+        .btn-side-action:hover { background: rgba(255, 255, 255, 0.09); border-color: var(--border-strong); }
 
         .red-alert-badge {
-            display: none;
-            align-items: center;
-            justify-content: center;
-            min-width: 17px;
-            height: 17px;
-            padding: 0 5px;
-            border-radius: 999px;
-            background: #ef4444;
-            color: #ffffff;
-            font-size: 10px;
-            font-weight: 800;
-            box-shadow: 0 0 10px rgba(239, 68, 68, 0.7);
+            display: none; align-items: center; justify-content: center;
+            min-width: 17px; height: 17px; padding: 0 5px; border-radius: 999px;
+            background: #ef4444; color: #ffffff; font-size: 10px; font-weight: 800;
+            box-shadow: 0 0 10px rgba(239, 68, 68, 0.75);
         }
         .red-alert-badge.visible { display: inline-flex; }
 
         .red-dot-badge {
-            display: none;
-            width: 9px;
-            height: 9px;
-            border-radius: 50%;
-            background: #ef4444;
-            box-shadow: 0 0 8px rgba(239, 68, 68, 0.85);
-            flex-shrink: 0;
+            display: none; width: 9px; height: 9px; border-radius: 50%;
+            background: #ef4444; box-shadow: 0 0 8px rgba(239, 68, 68, 0.9); flex-shrink: 0;
         }
         .red-dot-badge.visible { display: inline-block; }
 
-        .chats-header { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-muted); font-weight: 700; margin-bottom: 6px; padding: 0 4px; text-transform: uppercase; letter-spacing: 0.8px; }
-        #chats-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 5px; padding-bottom: 24px; }
+        .chats-header { display: flex; justify-content: space-between; font-size: 10px; color: var(--text-muted); font-weight: 700; margin-bottom: 6px; padding: 0 6px; text-transform: uppercase; letter-spacing: 0.8px; }
+        #chats-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 4px; padding-bottom: 24px; }
 
         .chat-item {
             position: relative;
-            background: rgba(255, 255, 255, 0.02); border: 1px solid var(--border-color);
-            border-radius: 10px; padding: 9px 10px; font-size: 12px; color: #e4e4e7;
-            display: flex; justify-content: space-between; align-items: center; gap: 6px; cursor: pointer; transition: all 0.18s;
+            background: transparent; border: 1px solid transparent;
+            border-radius: 999px; padding: 8px 12px; font-size: 12.5px; color: #e8eaed;
+            display: flex; justify-content: space-between; align-items: center; gap: 6px; cursor: pointer; transition: all 0.16s;
         }
-        .chat-item.pinned { border-color: rgba(255, 255, 255, 0.34); background: rgba(255, 255, 255, 0.06); }
-        .chat-item.active { background: rgba(255, 255, 255, 0.12); border-color: #ffffff; color: #ffffff; font-weight: 600; }
+        .chat-item.pinned { border-color: rgba(255, 255, 255, 0.16); background: rgba(255, 255, 255, 0.04); }
+        .chat-item.active { background: rgba(255, 255, 255, 0.12); color: #ffffff; font-weight: 600; }
         .chat-item:hover { background: rgba(255, 255, 255, 0.07); color: #ffffff; }
         .chat-item-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
         .unread-dot { width: 7px; height: 7px; border-radius: 50%; background: #ffffff; flex-shrink: 0; }
 
         .chat-item-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
         .chat-icon-btn {
-            color: var(--text-muted); font-size: 13px; cursor: pointer; border-radius: 6px;
+            color: var(--text-muted); font-size: 13px; cursor: pointer; border-radius: 50%;
             width: 24px; height: 24px; display: flex; align-items: center; justify-content: center;
             background: transparent; border: none; font-weight: 700;
         }
         .chat-icon-btn:hover { color: #ffffff; background: rgba(255, 255, 255, 0.14); }
 
         #chat-action-popover {
-            display: none;
-            position: fixed;
-            z-index: 150;
-            width: 220px;
-            background: #141417;
-            border: 1px solid rgba(255, 255, 255, 0.22);
-            border-radius: 14px;
-            padding: 6px;
-            box-shadow: 0 18px 44px rgba(0, 0, 0, 0.85);
+            display: none; position: fixed; z-index: 150; width: 220px;
+            background: #1a1b20; border: 1px solid rgba(255, 255, 255, 0.2);
+            border-radius: 16px; padding: 6px; box-shadow: 0 18px 44px rgba(0, 0, 0, 0.85);
             backdrop-filter: blur(18px);
         }
         #chat-action-popover.open { display: flex; flex-direction: column; gap: 2px; }
         .chat-menu-option {
-            width: 100%;
-            background: transparent;
-            border: none;
-            color: #f4f4f5;
-            padding: 9px 11px;
-            border-radius: 9px;
-            font-size: 12.5px;
-            font-weight: 500;
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            cursor: pointer;
-            text-align: left;
-            transition: background 0.15s;
+            width: 100%; background: transparent; border: none; color: #f4f4f5;
+            padding: 9px 11px; border-radius: 10px; font-size: 12.5px; font-weight: 500;
+            display: flex; align-items: center; gap: 10px; cursor: pointer; text-align: left;
         }
         .chat-menu-option:hover { background: rgba(255, 255, 255, 0.1); color: #ffffff; }
-        .chat-menu-option.danger { color: #e4e4e7; }
-        .chat-menu-option.danger:hover { background: rgba(255, 255, 255, 0.16); color: #ffffff; }
         .chat-menu-divider { height: 1px; background: rgba(255, 255, 255, 0.12); margin: 3px 6px; }
 
         .sidebar-footer { font-size: 11px; color: var(--text-muted); display: flex; flex-direction: column; gap: 7px; margin-top: auto; padding-top: 10px; border-top: 1px solid var(--border-color); }
-        .user-profile-card { background: rgba(255,255,255,0.04); border: 1px solid var(--border-color); border-radius: 11px; padding: 9px 10px; }
+        .user-profile-card { background: rgba(255,255,255,0.04); border: 1px solid var(--border-color); border-radius: 14px; padding: 9px 11px; }
         .footer-info { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 0 2px; }
-        .status-dot { width: 6px; height: 6px; background: #ffffff; border-radius: 50%; }
+        .status-dot { width: 6px; height: 6px; background: #34d399; border-radius: 50%; }
 
         .btn-google-login {
-            background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.22);
-            color: #ffffff; padding: 9px 10px; border-radius: 10px; font-size: 12px; font-weight: 600;
-            text-decoration: none; display: flex; align-items: center; justify-content: center; gap: 7px; transition: all 0.18s;
+            background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.2);
+            color: #ffffff; padding: 9px 10px; border-radius: 12px; font-size: 12px; font-weight: 600;
+            text-decoration: none; display: flex; align-items: center; justify-content: center; gap: 7px;
         }
-        .btn-google-login:hover { background: rgba(255, 255, 255, 0.14); }
+        .btn-google-login:hover { background: rgba(255, 255, 255, 0.12); }
 
         .btn-admin-panel {
-            background: rgba(255, 255, 255, 0.1);
-            border: 1px solid rgba(255, 255, 255, 0.3); color: #ffffff; padding: 8px 10px;
-            border-radius: 10px; font-size: 11.5px; font-weight: 700; cursor: pointer;
-            display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; margin-bottom: 6px;
+            background: rgba(255, 255, 255, 0.09); border: 1px solid rgba(255, 255, 255, 0.26);
+            color: #ffffff; padding: 8px 10px; border-radius: 12px; font-size: 11.5px; font-weight: 700;
+            cursor: pointer; display: flex; align-items: center; justify-content: center; gap: 6px;
+            width: 100%; margin-bottom: 6px;
         }
-        .btn-admin-panel:hover { background: rgba(255, 255, 255, 0.18); }
+        .btn-admin-panel:hover { background: rgba(255, 255, 255, 0.16); }
 
-        .status-badge { padding: 2px 7px; border-radius: 6px; font-size: 9.5px; font-weight: 800; text-transform: uppercase; display: inline-block; }
-        .badge-vip, .badge-admin { background: #ffffff; color: #09090b; border: 1px solid #ffffff; }
-        .badge-free { background: rgba(255, 255, 255, 0.1); color: #e4e4e7; border: 1px solid rgba(255, 255, 255, 0.22); }
-        .badge-banned { background: #18181b; color: #ffffff; border: 1px solid #ffffff; }
-        .badge-open, .badge-pending { background: #ffffff; color: #09090b; border: 1px solid #ffffff; }
-        .badge-closed, .badge-replied { background: rgba(255, 255, 255, 0.08); color: #a1a1aa; border: 1px solid rgba(255, 255, 255, 0.16); }
+        .status-badge { padding: 2px 7px; border-radius: 999px; font-size: 9.5px; font-weight: 800; text-transform: uppercase; display: inline-block; }
+        .badge-vip, .badge-admin { background: #e8eaed; color: #111318; }
+        .badge-free { background: rgba(255, 255, 255, 0.1); color: #e8eaed; border: 1px solid rgba(255, 255, 255, 0.2); }
+        .badge-banned { background: #27272a; color: #ffffff; border: 1px solid #ffffff; }
+        .badge-open { background: #e8eaed; color: #111318; }
+        .badge-closed { background: rgba(255, 255, 255, 0.08); color: #9aa0a6; border: 1px solid rgba(255, 255, 255, 0.16); }
 
-        /* Кнопка тикета справа снизу — кругляш с красным индикатором */
+        /* Круглая кнопка тикета справа снизу — только для пользователей */
         #ticket-circle-btn {
-            position: fixed;
-            right: 16px;
-            bottom: 18px;
-            z-index: 65;
-            width: 46px;
-            height: 46px;
-            border-radius: 50%;
-            background: rgba(16, 16, 20, 0.95);
-            border: 1px solid rgba(255, 255, 255, 0.32);
-            color: #ffffff;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            cursor: pointer;
-            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.78);
+            position: fixed; right: 18px; bottom: 20px; z-index: 65;
+            width: 46px; height: 46px; border-radius: 50%;
+            background: rgba(27, 28, 34, 0.95); border: 1px solid rgba(255, 255, 255, 0.26);
+            color: #ffffff; display: inline-flex; align-items: center; justify-content: center;
+            cursor: pointer; box-shadow: 0 10px 26px rgba(0, 0, 0, 0.65);
             transition: transform 0.18s, border-color 0.18s, right 0.24s ease;
         }
-        #ticket-circle-btn:hover {
-            transform: scale(1.06);
-            border-color: #ffffff;
-        }
-        body.ticket-window-open #ticket-circle-btn {
-            right: 396px;
-        }
+        #ticket-circle-btn:hover { transform: scale(1.06); border-color: #ffffff; }
+        body.ticket-window-open #ticket-circle-btn { right: 398px; }
+
         #ticket-circle-red-dot {
-            position: absolute;
-            top: -1px;
-            right: -1px;
-            min-width: 14px;
-            height: 14px;
-            padding: 0 3px;
-            border-radius: 999px;
-            background: #ef4444;
-            color: #ffffff;
-            font-size: 9px;
-            font-weight: 800;
-            border: 2px solid #0b0b0e;
-            display: none;
-            align-items: center;
-            justify-content: center;
+            position: absolute; top: -1px; right: -1px; min-width: 15px; height: 15px;
+            padding: 0 3px; border-radius: 999px; background: #ef4444; color: #ffffff;
+            font-size: 9px; font-weight: 800; border: 2px solid #0d0e11;
+            display: none; align-items: center; justify-content: center;
             box-shadow: 0 0 10px rgba(239, 68, 68, 0.9);
             animation: pulseRed 1.5s infinite;
         }
-        #ticket-circle-red-dot.visible {
-            display: inline-flex;
-        }
+        #ticket-circle-red-dot.visible { display: inline-flex; }
         @keyframes pulseRed {
             0%, 100% { transform: scale(1); }
             50% { transform: scale(1.16); }
         }
 
-        /* Плавающее окно тикета */
+        /* Плавающее окно тикета у пользователя */
         #ticket-floating-window {
-            display: none;
-            flex: 0 0 380px;
-            width: 380px;
-            max-width: 100vw;
-            height: 100dvh;
-            background: rgba(10, 10, 13, 0.96);
-            backdrop-filter: blur(16px);
-            border-left: 1px solid var(--border-color);
-            flex-direction: column;
-            z-index: 60;
+            display: none; flex: 0 0 380px; width: 380px; max-width: 100vw;
+            height: 100dvh; background: rgba(17, 18, 22, 0.97); backdrop-filter: blur(18px);
+            border-left: 1px solid var(--border-color); flex-direction: column; z-index: 60;
         }
-        body.ticket-window-open #ticket-floating-window {
-            display: flex;
-        }
+        body.ticket-window-open #ticket-floating-window { display: flex; }
 
         .tfw-header {
-            padding: 12px 14px;
-            border-bottom: 1px solid var(--border-color);
-            background: rgba(13, 13, 16, 0.9);
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            gap: 8px;
+            padding: 12px 14px; border-bottom: 1px solid var(--border-color);
+            background: rgba(21, 22, 27, 0.95); display: flex; align-items: center;
+            justify-content: space-between; gap: 8px;
         }
         .tfw-title { font-size: 13.5px; font-weight: 800; color: #ffffff; display: flex; align-items: center; gap: 7px; }
         .tfw-subtitle { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
 
+        .tfw-toolbar {
+            padding: 8px 14px; border-bottom: 1px solid var(--border-color);
+            background: rgba(255, 255, 255, 0.025); display: flex; align-items: center;
+            justify-content: space-between; gap: 8px; flex-wrap: wrap;
+        }
+        .tfw-select {
+            background: #1a1b20; border: 1px solid var(--border-color); color: #ffffff;
+            padding: 5px 9px; border-radius: 9px; font-size: 11.5px; outline: none; max-width: 210px;
+        }
+        .tfw-new-btn {
+            background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.24);
+            color: #ffffff; padding: 5px 10px; border-radius: 9px; font-size: 11px; font-weight: 700; cursor: pointer;
+        }
+        .tfw-new-btn:hover { background: rgba(255, 255, 255, 0.16); }
+
         .drawer-close-btn {
-            background: rgba(255, 255, 255, 0.05);
-            border: 1px solid var(--border-color);
-            color: #e4e4e7;
-            width: 30px;
-            height: 30px;
-            border-radius: 9px;
-            cursor: pointer;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 14px;
+            background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border-color);
+            color: #e4e4e7; width: 30px; height: 30px; border-radius: 9px; cursor: pointer;
+            display: flex; align-items: center; justify-content: center; font-size: 14px;
         }
         .drawer-close-btn:hover { background: rgba(255, 255, 255, 0.14); color: #ffffff; }
 
-        .tfw-meta-bar {
-            padding: 8px 14px;
-            border-bottom: 1px solid var(--border-color);
-            background: rgba(255, 255, 255, 0.03);
-            font-size: 11px;
-            color: #d4d4d8;
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            gap: 8px;
-            flex-wrap: wrap;
-        }
-
         .tfw-body {
-            flex: 1;
-            overflow-y: auto;
-            padding: 12px 14px;
-            display: flex;
-            flex-direction: column;
-            gap: 8px;
+            flex: 1; overflow-y: auto; padding: 12px 14px;
+            display: flex; flex-direction: column; gap: 8px;
         }
 
         .tg-bubble {
-            background: rgba(255, 255, 255, 0.05);
-            border: 1px solid var(--border-color);
-            border-radius: 12px;
-            padding: 9px 11px;
-            font-size: 12.5px;
-            line-height: 1.45;
-            color: #f4f4f5;
-            max-width: 92%;
+            background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border-color);
+            border-radius: 14px; padding: 9px 11px; font-size: 12.5px; line-height: 1.45;
+            color: #f4f4f5; max-width: 92%;
         }
         .tg-bubble.mine {
-            align-self: flex-end;
-            background: rgba(255, 255, 255, 0.14);
-            border-color: rgba(255, 255, 255, 0.28);
+            align-self: flex-end; background: rgba(255, 255, 255, 0.13);
+            border-color: rgba(255, 255, 255, 0.26);
         }
         .tg-bubble.bot {
-            align-self: flex-start;
-            background: rgba(255, 255, 255, 0.03);
-            border-style: dashed;
-            color: #d4d4d8;
+            align-self: flex-start; background: rgba(255, 255, 255, 0.03);
+            border-style: dashed; color: #d4d4d8;
         }
         .tg-bubble.admin {
-            align-self: flex-start;
-            background: rgba(239, 68, 68, 0.12);
+            align-self: flex-start; background: rgba(239, 68, 68, 0.12);
             border-color: rgba(239, 68, 68, 0.45);
         }
-        .tg-meta {
-            font-size: 10px;
-            color: var(--text-muted);
-            margin-bottom: 3px;
-            word-break: break-all;
-        }
+        .tg-meta { font-size: 10px; color: var(--text-muted); margin-bottom: 3px; word-break: break-all; }
 
         .tfw-footer {
-            padding: 10px 12px 14px 12px;
-            border-top: 1px solid var(--border-color);
-            background: rgba(13, 13, 16, 0.94);
+            padding: 10px 12px 14px 12px; border-top: 1px solid var(--border-color);
+            background: rgba(20, 21, 26, 0.96);
         }
-        .tfw-spam-hint {
-            font-size: 10.5px;
-            color: #f87171;
-            margin-bottom: 6px;
-            display: none;
-        }
+        .tfw-spam-hint { font-size: 10.5px; color: #f87171; margin-bottom: 6px; display: none; }
 
         #admin-modal, #vip-modal, #ticket-detail-modal, #toast-container {
             display: none; position: fixed; inset: 0;
-            background: rgba(0, 0, 0, 0.84); backdrop-filter: blur(10px); z-index: 100;
+            background: rgba(0, 0, 0, 0.82); backdrop-filter: blur(10px); z-index: 100;
             align-items: center; justify-content: center; padding: 14px;
         }
         #ticket-detail-modal { z-index: 120; }
         #toast-container { z-index: 9999; pointer-events: none; justify-content: flex-end; align-items: flex-end; padding: 20px; background: transparent; backdrop-filter: none; }
         .toast {
-            background: #141417; border: 1px solid rgba(255, 255, 255, 0.26); color: #ffffff; padding: 11px 16px;
-            border-radius: 12px; font-size: 12.5px; box-shadow: 0 12px 35px rgba(0,0,0,0.75); pointer-events: auto;
+            background: #1d1e24; border: 1px solid rgba(255, 255, 255, 0.24); color: #ffffff;
+            padding: 11px 16px; border-radius: 12px; font-size: 12.5px;
+            box-shadow: 0 12px 35px rgba(0,0,0,0.75); pointer-events: auto;
         }
         #admin-modal.active, #vip-modal.active, #ticket-detail-modal.active, #toast-container.active { display: flex; }
 
         .admin-box {
-            background: #0b0b0e; border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 20px;
+            background: #121317; border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 22px;
             width: 100%; max-width: 960px; height: 84dvh; display: flex; flex-direction: column; overflow: hidden;
             box-shadow: 0 24px 80px rgba(0, 0, 0, 0.9);
         }
         .soon-modal-box {
-            background: #0d0d10; border: 1px solid var(--border-color); border-radius: 20px;
+            background: #14151a; border: 1px solid var(--border-color); border-radius: 22px;
             width: 100%; max-width: 420px; padding: 26px; text-align: center;
         }
         .soon-pill {
             display: inline-block; background: rgba(255, 255, 255, 0.08); color: #ffffff;
-            border: 1px solid rgba(255, 255, 255, 0.25); padding: 4px 12px; border-radius: 999px;
+            border: 1px solid rgba(255, 255, 255, 0.22); padding: 4px 12px; border-radius: 999px;
             font-size: 11px; font-weight: 700; margin-bottom: 12px;
         }
         .admin-header {
             padding: 15px 20px; border-bottom: 1px solid var(--border-color);
-            display: flex; justify-content: space-between; align-items: center; background: #101014;
+            display: flex; justify-content: space-between; align-items: center; background: #17181d;
         }
         .admin-header h3 { font-size: 15px; color: #ffffff; font-weight: 800; }
-        .admin-close { background: rgba(255,255,255,0.04); border: 1px solid var(--border-color); color: var(--text-muted); font-size: 20px; cursor: pointer; line-height: 1; width: 32px; height: 32px; border-radius: 9px; display: inline-flex; align-items: center; justify-content: center; }
+        .admin-close { background: rgba(255,255,255,0.05); border: 1px solid var(--border-color); color: var(--text-muted); font-size: 20px; cursor: pointer; line-height: 1; width: 32px; height: 32px; border-radius: 10px; display: inline-flex; align-items: center; justify-content: center; }
         .admin-close:hover { color: #ffffff; background: rgba(255,255,255,0.12); }
 
         .admin-stats-strip {
             display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px;
-            padding: 10px 18px; background: #0d0d10; border-bottom: 1px solid var(--border-color);
+            padding: 10px 18px; background: #141519; border-bottom: 1px solid var(--border-color);
         }
         .admin-stat-card {
             background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color);
-            border-radius: 12px; padding: 9px 12px; display: flex; flex-direction: column; gap: 2px;
+            border-radius: 14px; padding: 9px 12px; display: flex; flex-direction: column; gap: 2px;
         }
         .admin-stat-label { font-size: 10.5px; color: var(--text-muted); font-weight: 600; }
         .admin-stat-val { font-size: 16px; font-weight: 800; color: #ffffff; }
 
         .admin-nav-tabs, .admin-filters {
-            display: flex; gap: 6px; padding: 10px 18px; background: #09090b;
+            display: flex; gap: 6px; padding: 10px 18px; background: #111216;
             border-bottom: 1px solid var(--border-color); flex-wrap: wrap; align-items: center; justify-content: space-between;
         }
         .admin-nav-left, .admin-filters-left, .admin-filters-right { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 
         .admin-search-input {
             background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border-color);
-            color: #ffffff; padding: 6px 11px; border-radius: 9px; font-size: 12px; outline: none; min-width: 210px;
+            color: #ffffff; padding: 6px 12px; border-radius: 999px; font-size: 12px; outline: none; min-width: 210px;
         }
         .admin-search-input:focus { border-color: #ffffff; }
 
         .tab-btn, .filter-btn {
             background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color); color: var(--text-muted);
-            padding: 6px 12px; border-radius: 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+            padding: 6px 12px; border-radius: 999px; font-size: 11.5px; font-weight: 600; cursor: pointer;
             display: inline-flex; align-items: center; gap: 6px;
         }
         .tab-btn:hover, .filter-btn:hover { color: #ffffff; border-color: var(--border-strong); }
-        .tab-btn.active { background: #ffffff; color: #09090b; border-color: #ffffff; font-weight: 700; }
+        .tab-btn.active { background: #e8eaed; color: #111318; border-color: #e8eaed; font-weight: 700; }
         .filter-btn.active { background: rgba(255, 255, 255, 0.16); border-color: #ffffff; color: #ffffff; }
 
         .admin-content { padding: 16px 18px; overflow-y: auto; flex: 1; }
-        .admin-table-wrap { border: 1px solid var(--border-color); border-radius: 14px; overflow-x: auto; background: rgba(255,255,255,0.015); }
+        .admin-table-wrap { border: 1px solid var(--border-color); border-radius: 16px; overflow-x: auto; background: rgba(255,255,255,0.015); }
         .admin-table { width: 100%; border-collapse: collapse; font-size: 12px; }
         .admin-table th, .admin-table td { padding: 11px 12px; text-align: left; border-bottom: 1px solid var(--border-color); color: #f4f4f5; vertical-align: middle; }
         .admin-table th { color: var(--text-muted); font-weight: 700; background: rgba(255,255,255,0.04); font-size: 11px; text-transform: uppercase; letter-spacing: 0.4px; }
         .admin-table tr:last-child td { border-bottom: none; }
-        .admin-table tr:hover td { background: rgba(255,255,255,0.025); }
         .admin-table select {
-            background: #141418; border: 1px solid var(--border-strong); color: #ffffff;
-            padding: 6px 9px; border-radius: 8px; font-size: 11.5px; outline: none; cursor: pointer;
+            background: #1b1c22; border: 1px solid var(--border-strong); color: #ffffff;
+            padding: 6px 10px; border-radius: 9px; font-size: 11.5px; outline: none; cursor: pointer;
         }
 
         .ticket-card {
             background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border-color);
-            border-radius: 12px; padding: 12px 14px; margin-bottom: 9px; display: flex; flex-direction: column; gap: 7px;
-            cursor: pointer; transition: all 0.18s;
+            border-radius: 14px; padding: 12px 14px; margin-bottom: 9px; display: flex; flex-direction: column; gap: 7px;
+            cursor: pointer; transition: all 0.16s;
         }
         .ticket-card.has-unread { border-color: #ef4444; background: rgba(239, 68, 68, 0.1); }
         .ticket-card:hover { background: rgba(255, 255, 255, 0.07); border-color: var(--border-strong); }
         .ticket-header { display: flex; justify-content: space-between; align-items: center; font-size: 11px; color: var(--text-muted); gap: 8px; flex-wrap: wrap; }
-        .ticket-msg { font-size: 12.5px; color: #f4f4f5; line-height: 1.45; background: rgba(0,0,0,0.45); padding: 8px 10px; border-radius: 8px; }
+        .ticket-msg { font-size: 12.5px; color: #f4f4f5; line-height: 1.45; background: rgba(0,0,0,0.4); padding: 8px 10px; border-radius: 10px; }
         .ticket-thread { display: flex; flex-direction: column; gap: 8px; margin-bottom: 14px; }
         .ticket-bubble {
             background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color);
-            border-radius: 10px; padding: 9px 12px; font-size: 12.5px; line-height: 1.45;
+            border-radius: 12px; padding: 9px 12px; font-size: 12.5px; line-height: 1.45;
         }
         .ticket-bubble.admin-msg { border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.12); }
         .ticket-bubble-meta { font-size: 10.5px; color: var(--text-muted); margin-bottom: 4px; display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 
-        /* Основная область — с полупрозрачным фоном фотки */
+        /* Основная область в стиле gemini.google.com */
         #main {
             flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; position: relative;
             height: 100dvh; overflow: hidden; z-index: 1;
-            background-color: #07080b;
-            transition: flex-basis 0.24s ease;
+            background-color: #0e0f13;
         }
         #main::before {
-            content: '';
-            position: absolute;
-            inset: 0;
+            content: ''; position: absolute; inset: 0;
             background-image: var(--touch-bg-image);
-            background-size: cover;
-            background-position: center;
-            background-repeat: no-repeat;
-            opacity: 0.38;
-            pointer-events: none;
-            z-index: 0;
+            background-size: cover; background-position: center; background-repeat: no-repeat;
+            opacity: 0.24; pointer-events: none; z-index: 0;
         }
         #main::after {
-            content: '';
-            position: absolute;
-            inset: 0;
-            background: linear-gradient(180deg, rgba(6, 7, 10, 0.56) 0%, rgba(6, 7, 10, 0.48) 50%, rgba(6, 7, 10, 0.72) 100%);
-            pointer-events: none;
-            z-index: 0;
+            content: ''; position: absolute; inset: 0;
+            background: linear-gradient(180deg, rgba(14, 15, 19, 0.72) 0%, rgba(14, 15, 19, 0.64) 55%, rgba(14, 15, 19, 0.86) 100%);
+            pointer-events: none; z-index: 0;
         }
 
         #chat-header {
-            min-height: 58px; border-bottom: 1px solid var(--border-color);
+            min-height: 60px;
             display: flex; align-items: center; justify-content: space-between; gap: 10px;
-            padding: 8px 20px; background: rgba(9, 9, 11, 0.72); backdrop-filter: blur(14px); z-index: 10;
+            padding: 10px 22px; background: rgba(14, 15, 19, 0.65); backdrop-filter: blur(14px); z-index: 10;
         }
         .header-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
         .header-right { display: flex; align-items: center; gap: 8px; }
         .menu-toggle {
-            background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color);
-            color: #ffffff; border-radius: 10px; padding: 7px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+            background: rgba(255, 255, 255, 0.05); border: 1px solid transparent;
+            color: #e8eaed; border-radius: 50%; width: 36px; height: 36px; cursor: pointer;
+            display: flex; align-items: center; justify-content: center; flex-shrink: 0;
         }
-        .menu-toggle:hover { border-color: var(--border-strong); background: rgba(255, 255, 255, 0.1); }
-        #chat-header h3 { font-size: 14px; font-weight: 700; color: #ffffff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 340px; }
+        .menu-toggle:hover { background: rgba(255, 255, 255, 0.11); color: #ffffff; }
+        #chat-header h3 { font-size: 15px; font-weight: 600; color: #e8eaed; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 360px; }
 
         .model-pill {
-            background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border-color);
-            color: #ffffff; padding: 5px 12px; border-radius: 18px; font-size: 11px; font-weight: 700;
+            background: rgba(255, 255, 255, 0.07); border: 1px solid var(--border-color);
+            color: #e8eaed; padding: 6px 13px; border-radius: 999px; font-size: 11.5px; font-weight: 700;
             display: flex; align-items: center; gap: 6px; white-space: nowrap;
         }
 
         #chat-container {
-            flex: 1; overflow-y: auto; padding: 20px 20px 145px 20px;
-            display: flex; flex-direction: column; gap: 16px; max-width: 920px; width: 100%; margin: 0 auto; z-index: 2;
+            flex: 1; overflow-y: auto; padding: 24px 24px 160px 24px;
+            display: flex; flex-direction: column; gap: 20px; max-width: 820px; width: 100%; margin: 0 auto; z-index: 2;
         }
 
-        .welcome-dashboard { display: flex; flex-direction: column; gap: 14px; width: 100%; margin: auto 0; padding: 10px 0; }
-        .hero-banner {
-            background: rgba(12, 12, 15, 0.72); backdrop-filter: blur(12px);
-            border: 1px solid var(--border-color); border-radius: 20px; padding: 22px 24px;
+        .welcome-dashboard { display: flex; flex-direction: column; gap: 20px; width: 100%; margin: auto 0; padding: 12px 0; }
+        .hero-greeting { padding: 4px 4px; }
+        .hero-greeting h1 {
+            font-size: 32px; font-weight: 700; line-height: 1.2; letter-spacing: -0.02em;
+            background: linear-gradient(90deg, #ffffff 0%, #c4c7c5 55%, #8ab4f8 100%);
+            -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+            margin-bottom: 6px;
         }
-        .hero-badge {
-            display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.08);
-            border: 1px solid var(--border-color); color: #ffffff; font-size: 10.5px; font-weight: 700;
-            padding: 4px 10px; border-radius: 20px; margin-bottom: 10px; text-transform: uppercase; letter-spacing: 0.5px;
-        }
-        .hero-banner h1 { font-size: 22px; font-weight: 800; color: #ffffff; line-height: 1.25; margin-bottom: 6px; }
-        .hero-banner p { font-size: 13px; color: #e4e4e7; line-height: 1.5; }
+        .hero-greeting p { font-size: 14px; color: var(--text-muted); line-height: 1.5; }
 
-        .quick-prompts-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+        .quick-prompts-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
         .quick-prompt-card {
-            background: rgba(12, 12, 15, 0.72); backdrop-filter: blur(10px); border: 1px solid var(--border-color);
-            border-radius: 14px; padding: 13px 14px; text-align: left; cursor: pointer; transition: all 0.18s;
-            color: #ffffff; display: flex; flex-direction: column; gap: 3px;
+            background: var(--surface-card); backdrop-filter: blur(12px);
+            border: 1px solid var(--border-color); border-radius: 18px; padding: 15px 16px;
+            text-align: left; cursor: pointer; transition: all 0.18s;
+            color: #f5f6f8; display: flex; flex-direction: column; gap: 5px;
         }
-        .quick-prompt-card:hover { background: rgba(24, 24, 28, 0.86); border-color: #ffffff; }
-        .quick-prompt-card strong { font-size: 12.5px; color: #ffffff; }
-        .quick-prompt-card span { font-size: 11px; color: var(--text-muted); }
+        .quick-prompt-card:hover { background: rgba(34, 36, 44, 0.92); border-color: var(--border-strong); transform: translateY(-1px); }
+        .quick-prompt-card strong { font-size: 13px; font-weight: 700; color: #ffffff; }
+        .quick-prompt-card span { font-size: 11.5px; color: var(--text-muted); line-height: 1.35; }
 
         .msg-row { display: flex; flex-direction: column; width: 100%; }
         .msg-row.user-row { align-items: flex-end; }
         .msg-row.bot-row { align-items: flex-start; }
 
         .think-timer {
-            font-size: 11px;
-            color: #e4e4e7;
-            margin-bottom: 4px;
-            padding-left: 2px;
+            font-size: 11px; color: var(--text-muted); margin-bottom: 5px; padding-left: 4px;
             font-variant-numeric: tabular-nums;
-            text-shadow: 0 1px 4px rgba(0,0,0,0.8);
         }
 
         .msg-user {
-            background: var(--user-msg-bg); backdrop-filter: blur(10px); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.26);
-            border-radius: 16px 16px 4px 16px; padding: 11px 15px; font-size: 13.5px; line-height: 1.5; max-width: 82%; word-break: break-word;
+            background: var(--user-msg-bg); color: #ffffff; border: 1px solid rgba(255, 255, 255, 0.14);
+            border-radius: 20px 20px 6px 20px; padding: 11px 16px; font-size: 14px; line-height: 1.52;
+            max-width: 78%; word-break: break-word;
         }
         .msg-bot {
-            background: var(--bot-msg-bg); backdrop-filter: blur(12px); border: 1px solid var(--border-color); color: #f4f4f5;
-            border-radius: 16px 16px 16px 4px; padding: 15px 18px; font-size: 13.5px; line-height: 1.62; max-width: 92%; word-break: break-word;
+            background: var(--bot-msg-bg); backdrop-filter: blur(12px); border: 1px solid var(--border-color);
+            color: #f1f3f4; border-radius: 6px 20px 20px 20px; padding: 15px 18px;
+            font-size: 14px; line-height: 1.65; max-width: 95%; word-break: break-word;
         }
         .msg-info-notice {
-            background: rgba(16, 16, 20, 0.84); border: 1px solid rgba(255, 255, 255, 0.25);
-            color: #ffffff; border-radius: 13px; padding: 12px 15px; font-size: 12.5px; line-height: 1.5;
+            background: rgba(25, 26, 32, 0.9); border: 1px solid rgba(255, 255, 255, 0.22);
+            color: #ffffff; border-radius: 16px; padding: 12px 16px; font-size: 13px; line-height: 1.5;
         }
         .msg-bot p { margin-bottom: 8px; }
         .msg-bot p:last-child { margin-bottom: 0; }
-        .msg-bot ul, .msg-bot ol { margin: 6px 0 10px 18px; }
+        .msg-bot ul, .msg-bot ol { margin: 6px 0 10px 20px; }
         .msg-bot li { margin-bottom: 4px; }
         .msg-bot code { background: rgba(255, 255, 255, 0.1); padding: 2px 6px; border-radius: 6px; font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #ffffff; }
-        .msg-bot pre { background: rgba(5, 5, 6, 0.9); padding: 13px; border-radius: 12px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.16); position: relative; }
+        .msg-bot pre { background: rgba(10, 11, 14, 0.92); padding: 14px; border-radius: 14px; overflow-x: auto; margin: 10px 0; border: 1px solid rgba(255,255,255,0.14); position: relative; }
         .msg-bot pre code { background: transparent; padding: 0; color: #f4f4f5; }
 
-        .txt-green { color: #ffffff; text-decoration: underline; text-underline-offset: 3px; font-weight: 700; }
-        .txt-blue { color: #e4e4e7; font-weight: 700; font-style: italic; }
-        .txt-purple { color: #ffffff; font-weight: 800; }
-        .txt-gold { color: #d4d4d8; font-weight: 700; }
+        .bot-actions-bar { display: flex; gap: 6px; margin-top: 6px; padding-left: 2px; }
+        .bot-quick-btn {
+            background: rgba(255, 255, 255, 0.04); border: 1px solid var(--border-color);
+            color: var(--text-muted); border-radius: 999px; padding: 4px 10px;
+            font-size: 11px; font-weight: 600; cursor: pointer; transition: all 0.15s;
+        }
+        .bot-quick-btn:hover { background: rgba(255, 255, 255, 0.1); color: #ffffff; }
 
-        .table-wrap { width: 100%; overflow-x: auto; margin: 10px 0; border-radius: 12px; border: 1px solid rgba(255, 255, 255, 0.16); }
-        .msg-bot table {
-            width: 100%; border-collapse: collapse; font-size: 12.5px;
-            background: rgba(10, 10, 13, 0.85);
-        }
-        .msg-bot th {
-            background: rgba(255, 255, 255, 0.08); color: #ffffff; font-weight: 700;
-            text-align: left; padding: 9px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.18);
-        }
-        .msg-bot td {
-            padding: 8px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-            color: #e4e4e7; vertical-align: top;
-        }
+        .txt-green { color: #6ee7b7; font-weight: 700; }
+        .txt-blue { color: #93c5fd; font-weight: 700; }
+        .txt-purple { color: #d8b4fe; font-weight: 800; }
+        .txt-gold { color: #fcd34d; font-weight: 700; }
+
+        .table-wrap { width: 100%; overflow-x: auto; margin: 10px 0; border-radius: 14px; border: 1px solid rgba(255, 255, 255, 0.14); }
+        .msg-bot table { width: 100%; border-collapse: collapse; font-size: 12.5px; background: rgba(14, 15, 19, 0.88); }
+        .msg-bot th { background: rgba(255, 255, 255, 0.07); color: #ffffff; font-weight: 700; text-align: left; padding: 9px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.15); }
+        .msg-bot td { padding: 8px 12px; border-bottom: 1px solid rgba(255, 255, 255, 0.08); color: #e4e4e7; vertical-align: top; }
         .msg-bot tr:last-child td { border-bottom: none; }
 
-        .chat-image-thumb { max-width: 100%; max-height: 260px; border-radius: 12px; display: block; margin-bottom: 8px; border: 1px solid rgba(255,255,255,0.2); object-fit: cover; }
+        .chat-image-thumb { max-width: 100%; max-height: 260px; border-radius: 14px; display: block; margin-bottom: 8px; border: 1px solid rgba(255,255,255,0.18); object-fit: cover; }
         .copy-code-btn {
             position: absolute; top: 8px; right: 8px; background: rgba(255,255,255,0.1);
-            border: 1px solid rgba(255,255,255,0.2); color: #ffffff; font-size: 10.5px; font-weight: 600;
-            padding: 4px 9px; border-radius: 7px; cursor: pointer;
+            border: 1px solid rgba(255,255,255,0.18); color: #ffffff; font-size: 10.5px; font-weight: 600;
+            padding: 4px 9px; border-radius: 8px; cursor: pointer;
         }
-        .copy-code-btn:hover { background: rgba(255, 255, 255, 0.22); }
-        .file-preview-tag { display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.1); padding: 4px 9px; border-radius: 8px; font-size: 11px; margin-bottom: 6px; color: #ffffff; }
+        .copy-code-btn:hover { background: rgba(255, 255, 255, 0.2); }
+        .file-preview-tag { display: inline-flex; align-items: center; gap: 6px; background: rgba(255, 255, 255, 0.1); padding: 4px 10px; border-radius: 999px; font-size: 11px; margin-bottom: 6px; color: #ffffff; }
 
         .loader-box {
             display: flex; align-items: center; gap: 10px; background: var(--bot-msg-bg); backdrop-filter: blur(12px);
-            border: 1px solid var(--border-color); border-radius: 16px 16px 16px 4px; padding: 12px 16px; font-size: 12.5px; color: #e4e4e7;
+            border: 1px solid var(--border-color); border-radius: 999px; padding: 9px 16px; font-size: 12.5px; color: #e4e4e7;
             font-variant-numeric: tabular-nums;
         }
         .spinner { width: 14px; height: 14px; border: 2px solid rgba(255,255,255,0.2); border-top-color: #ffffff; border-radius: 50%; animation: spin 0.75s linear infinite; }
         @keyframes spin { to { transform: rotate(360deg); } }
 
+        /* Плавающая панель ввода в стиле Gemini */
         #input-wrapper {
             position: absolute; bottom: 0; left: 0; right: 0;
-            padding: 8px 20px 16px 20px; padding-bottom: calc(16px + env(safe-area-inset-bottom));
-            background: linear-gradient(180deg, rgba(6, 6, 8, 0) 0%, rgba(6, 6, 8, 0.82) 78%);
+            padding: 10px 24px 18px 24px; padding-bottom: calc(18px + env(safe-area-inset-bottom));
+            background: linear-gradient(180deg, rgba(14, 15, 19, 0) 0%, rgba(14, 15, 19, 0.9) 78%);
             z-index: 20;
         }
-        .input-area-max { max-width: 920px; margin: 0 auto; display: flex; flex-direction: column; gap: 7px; }
+        .input-area-max { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 8px; }
 
-        .bottom-controls-bar {
-            display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+        #input-container {
+            background: var(--surface-pill); backdrop-filter: blur(18px);
+            border: 1px solid rgba(255, 255, 255, 0.16); border-radius: 26px;
+            padding: 10px 14px; display: flex; flex-direction: column; gap: 8px;
+            box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
         }
+        #input-container:focus-within { border-color: rgba(255, 255, 255, 0.34); }
+        #file-info-bar { display: none; align-items: center; justify-content: space-between; background: rgba(255, 255, 255, 0.07); padding: 5px 12px; border-radius: 999px; font-size: 11.5px; color: #ffffff; }
+        #file-info-bar button { background: none; border: none; color: #ffffff; cursor: pointer; font-size: 13px; }
+
+        .input-top-row { display: flex; align-items: center; width: 100%; }
+        #prompt-input { flex: 1; background: transparent; border: none; color: #ffffff; font-size: 14.5px; outline: none; min-width: 0; padding: 4px 6px; }
+        #prompt-input::placeholder { color: var(--text-muted); }
+
+        .input-bottom-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+        .input-tools-left { display: flex; align-items: center; gap: 6px; }
+        .input-tools-right { display: flex; align-items: center; gap: 8px; }
+
+        .mini-btn {
+            background: rgba(255, 255, 255, 0.05); border: 1px solid transparent; color: #d4d4d8;
+            height: 34px; padding: 0 10px; border-radius: 999px; cursor: pointer;
+            display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600; flex-shrink: 0;
+        }
+        .mini-btn:hover { background: rgba(255, 255, 255, 0.12); color: #ffffff; }
 
         .gemini-version-switch {
-            display: inline-flex; align-items: center; background: rgba(14, 14, 17, 0.86);
-            backdrop-filter: blur(12px);
-            border: 1px solid var(--border-color); border-radius: 12px; padding: 3px; gap: 3px; flex-shrink: 0;
+            display: inline-flex; align-items: center; background: rgba(255, 255, 255, 0.05);
+            border: 1px solid rgba(255, 255, 255, 0.12); border-radius: 999px; padding: 2px; gap: 2px; flex-shrink: 0;
         }
         .ver-btn {
             border: none; background: transparent; color: var(--text-muted); font-size: 11px; font-weight: 700;
-            padding: 5px 10px; border-radius: 9px; cursor: pointer; transition: all 0.18s; white-space: nowrap;
+            padding: 4px 10px; border-radius: 999px; cursor: pointer; transition: all 0.16s; white-space: nowrap;
         }
-        .ver-btn.active { background: #ffffff; color: #09090b; }
-
-        #input-container {
-            background: rgba(12, 12, 15, 0.84); backdrop-filter: blur(16px);
-            border: 1px solid var(--border-color); border-radius: 17px;
-            padding: 7px 10px; display: flex; flex-direction: column; gap: 6px;
-        }
-        #input-container:focus-within { border-color: #ffffff; }
-        #file-info-bar { display: none; align-items: center; justify-content: space-between; background: rgba(255, 255, 255, 0.08); padding: 5px 10px; border-radius: 8px; font-size: 11px; color: #ffffff; }
-        #file-info-bar button { background: none; border: none; color: #ffffff; cursor: pointer; font-size: 13px; }
-
-        .input-row { display: flex; gap: 7px; align-items: center; width: 100%; }
-        .mini-btn {
-            background: rgba(255, 255, 255, 0.05); border: 1px solid var(--border-color); color: #e4e4e7;
-            padding: 9px; border-radius: 11px; cursor: pointer; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
-        }
-        .mini-btn:hover { background: rgba(255, 255, 255, 0.14); color: #ffffff; }
-        #prompt-input { flex: 1; background: transparent; border: none; color: #ffffff; font-size: 14px; outline: none; min-width: 0; padding: 5px; }
-        #prompt-input::placeholder { color: var(--text-muted); }
+        .ver-btn.active { background: #e8eaed; color: #111318; }
 
         .btn-action {
-            background: #ffffff; color: #09090b; border: 1px solid #ffffff; border-radius: 11px;
-            padding: 10px 18px; font-size: 12.5px; font-weight: 800; cursor: pointer; flex-shrink: 0;
-            display: flex; align-items: center; justify-content: center; min-width: 96px;
+            background: #e8eaed; color: #111318; border: none; border-radius: 999px;
+            padding: 8px 16px; font-size: 12.5px; font-weight: 800; cursor: pointer; flex-shrink: 0;
+            display: inline-flex; align-items: center; justify-content: center; min-width: 92px;
         }
-        .btn-action:hover:not(:disabled) { background: #e4e4e7; }
+        .btn-action:hover:not(:disabled) { background: #ffffff; }
         .btn-action:disabled { opacity: 0.48; cursor: not-allowed; }
-        .btn-action.cancel-mode { background: rgba(255, 255, 255, 0.12); border: 1px solid var(--border-strong); color: #ffffff; }
+        .btn-action.cancel-mode { background: rgba(255, 255, 255, 0.14); border: 1px solid var(--border-strong); color: #ffffff; }
 
         @media (max-width: 1024px) {
             #sidebar { position: fixed; top: 0; left: 0; margin-left: 0 !important; transform: translateX(-100%); }
             #sidebar.mobile-open { transform: translateX(0); }
-            #chat-container { padding: 16px 16px 155px 16px; }
+            #chat-container { padding: 18px 18px 165px 18px; }
             .admin-stats-strip { grid-template-columns: repeat(2, 1fr); }
             #ticket-floating-window { position: fixed; right: 0; top: 0; width: 360px; max-width: 92vw; z-index: 80; }
             body.ticket-window-open #ticket-circle-btn { right: 374px; }
@@ -2069,17 +1930,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         @media (max-width: 640px) {
             #chat-header { padding: 8px 12px; }
-            #chat-header h3 { font-size: 13px; max-width: 150px; }
-            .model-pill { font-size: 10px; padding: 4px 8px; }
-            #chat-container { padding: 12px 12px 175px 12px; gap: 12px; }
+            #chat-header h3 { font-size: 13.5px; max-width: 155px; }
+            .model-pill { font-size: 10.5px; padding: 4px 9px; }
+            #chat-container { padding: 14px 14px 175px 14px; gap: 14px; }
             #input-wrapper { padding: 8px 12px 14px 12px; padding-bottom: calc(14px + env(safe-area-inset-bottom)); }
-            .hero-banner { padding: 16px; border-radius: 16px; }
-            .hero-banner h1 { font-size: 18px; }
+            .hero-greeting h1 { font-size: 25px; }
             .quick-prompts-grid { grid-template-columns: 1fr; }
-            .btn-action { min-width: 78px; padding: 9px 12px; font-size: 12px; }
-            .msg-user { max-width: 92%; font-size: 13px; }
-            .msg-bot { max-width: 100%; padding: 13px 14px; font-size: 13px; }
-            #ticket-circle-btn { right: 12px; bottom: 14px; width: 42px; height: 42px; }
+            .btn-action { min-width: 78px; padding: 8px 12px; font-size: 12px; }
+            .msg-user { max-width: 92%; font-size: 13.5px; }
+            .msg-bot { max-width: 100%; padding: 13px 15px; font-size: 13.5px; }
+            #ticket-circle-btn { right: 12px; bottom: 16px; width: 42px; height: 42px; }
             body.ticket-window-open #ticket-circle-btn { right: calc(100vw - 56px); }
             #ticket-floating-window { width: 100vw; max-width: 100vw; }
             .admin-stats-strip { grid-template-columns: repeat(2, 1fr); }
@@ -2087,7 +1947,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
     </style>
 </head>
-<body>
+<body class="__BODY_ROLE_CLASS__">
     <div id="sidebar-overlay" onclick="toggleSidebar()"></div>
     <div id="toast-container"><div class="toast" id="toast-msg">Готово</div></div>
 
@@ -2113,8 +1973,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </button>
     </div>
 
-    <!-- Круглая кнопка тикета справа снизу с красным индикатором -->
-    <button type="button" id="ticket-circle-btn" onclick="toggleTicketFloatingWindow()" title="Тикет">
+    <!-- Круглая кнопка тикета справа снизу (только для пользователей) -->
+    <button type="button" id="ticket-circle-btn" onclick="toggleTicketFloatingWindow()" title="Мои тикеты">
         <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1">
             <path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>
         </svg>
@@ -2143,13 +2003,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 <button type="button" class="admin-close" onclick="closeTicketDetail()">×</button>
             </div>
             <div class="admin-content" id="ticket-detail-body">Загрузка...</div>
-            <div style="padding:12px 16px; border-top:1px solid var(--border-color); background:#101014; display:flex; flex-direction:column; gap:8px;">
+            <div style="padding:12px 16px; border-top:1px solid var(--border-color); background:#17181d; display:flex; flex-direction:column; gap:8px;">
                 <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
                     <span id="ticket-detail-status-badge" class="status-badge badge-open">open</span>
                     <button type="button" class="filter-btn" id="ticket-toggle-status-btn" onclick="toggleTicketStatus()">Закрыть заявку</button>
                 </div>
                 <form onsubmit="sendTicketReply(event)" style="display:flex; gap:8px;">
-                    <input type="text" id="ticket-reply-input" placeholder="Ответить пользователю..." style="flex:1; background:rgba(0,0,0,0.45); border:1px solid var(--border-color); color:#fff; padding:9px 12px; border-radius:10px; font-size:12.5px; outline:none;" />
+                    <input type="text" id="ticket-reply-input" placeholder="Ответить пользователю..." style="flex:1; background:rgba(0,0,0,0.4); border:1px solid var(--border-color); color:#fff; padding:9px 12px; border-radius:12px; font-size:12.5px; outline:none;" />
                     <button type="submit" id="ticket-modal-reply-btn" class="btn-action">Ответить</button>
                 </form>
             </div>
@@ -2254,8 +2114,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="brand">
             <div class="brand-left">
                 <svg class="brand-logo-svg" viewBox="0 0 100 100" fill="none" xmlns="http://www.w3.org/2000/svg">
-                    <path d="M50 8 L88 35 L50 92 L12 35 Z" stroke="#ffffff" stroke-width="4" fill="rgba(255,255,255,0.08)" />
-                    <path d="M12 35 L88 35 M50 8 L30 35 M50 8 L70 35 M50 92 L30 35 M50 92 L70 35" stroke="#ffffff" stroke-width="2" opacity="0.75" />
+                    <path d="M50 8 L88 35 L50 92 L12 35 Z" stroke="#ffffff" stroke-width="4.5" fill="rgba(255,255,255,0.08)" />
+                    <path d="M12 35 L88 35 M50 8 L30 35 M50 8 L70 35 M50 92 L30 35 M50 92 L70 35" stroke="#ffffff" stroke-width="2.2" opacity="0.8" />
                 </svg>
                 <h2>Rubinov AI</h2>
             </div>
@@ -2264,21 +2124,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <button type="button" class="btn-new-chat" onclick="createNewChat()">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 5v14M5 12h14"/></svg>
-            Новый диалог
+            Новый чат
         </button>
 
         <div class="sidebar-quick-actions">
-            <button type="button" class="btn-side-action btn-side-vip" onclick="toggleVipModal(true)">Скоро • Тарифы</button>
+            <button type="button" class="btn-side-action" onclick="toggleVipModal(true)">✦ Тарифы</button>
         </div>
 
-        <div class="chats-header"><span>История чатов (<span id="chat-count">1</span>/10)</span></div>
+        <div class="chats-header"><span>Недавние чаты (<span id="chat-count">1</span>/10)</span></div>
         <div id="chats-list"></div>
 
         <div class="sidebar-footer">
             USER_AUTH_BLOCK
             <div class="footer-info">
                 <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5 Online</span></div>
-                <span style="font-size:10px; opacity:0.65;">v4.6</span>
+                <span style="font-size:10px; opacity:0.65;">v5.0</span>
             </div>
         </div>
     </div>
@@ -2287,9 +2147,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div id="chat-header">
             <div class="header-left">
                 <button type="button" class="menu-toggle" onclick="toggleSidebar()" title="Меню">
-                    <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
                 </button>
-                <h3 id="current-chat-title">Новый диалог</h3>
+                <h3 id="current-chat-title">Новый чат</h3>
             </div>
             <div class="header-right">
                 <span class="model-pill" id="active-model-badge">Gemini 2.5</span>
@@ -2300,63 +2160,68 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         <div id="input-wrapper">
             <div class="input-area-max">
-                <div class="bottom-controls-bar">
-                    <div class="gemini-version-switch" title="Выберите версию Gemini">
-                        <button type="button" class="ver-btn active" id="btn-ver-25" onclick="selectModelVersion('2.5')">Gemini 2.5</button>
-                        <button type="button" class="ver-btn" id="btn-ver-35" onclick="selectModelVersion('3.5')">Gemini 3.5</button>
-                    </div>
-                </div>
-
                 <div id="input-container">
                     <div id="file-info-bar">
                         <span id="file-name-text">Файл прикреплен</span>
                         <button type="button" onclick="removeSelectedFile()">✕</button>
                     </div>
-                    <div class="input-row">
-                        <input type="file" id="file-input" accept="image/*" style="display: none;" onchange="handleFileSelect(event)" />
-                        <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>
-                        </button>
-                        <button type="button" class="mini-btn" onclick="triggerImageGenerationPrompt()" title="Сгенерировать изображение">
-                            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-                        </button>
-                        <input type="text" id="prompt-input" placeholder="Напишите вопрос или задачу..." onkeydown="handleKeyPress(event)" />
-                        <button type="button" class="btn-action" id="action-btn" onclick="handleActionButton()">Отправить</button>
+                    <div class="input-top-row">
+                        <input type="text" id="prompt-input" placeholder="Спросите Rubinov AI..." onkeydown="handleKeyPress(event)" />
+                    </div>
+                    <div class="input-bottom-row">
+                        <div class="input-tools-left">
+                            <input type="file" id="file-input" accept="image/*" style="display: none;" onchange="handleFileSelect(event)" />
+                            <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото">
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+                                <span>Фото</span>
+                            </button>
+                            <button type="button" class="mini-btn" onclick="triggerImageGenerationPrompt()" title="Сгенерировать изображение">
+                                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
+                                <span>Картинка</span>
+                            </button>
+                        </div>
+                        <div class="input-tools-right">
+                            <div class="gemini-version-switch" title="Выберите версию Gemini">
+                                <button type="button" class="ver-btn active" id="btn-ver-25" onclick="selectModelVersion('2.5')">2.5</button>
+                                <button type="button" class="ver-btn" id="btn-ver-35" onclick="selectModelVersion('3.5')">3.5</button>
+                            </div>
+                            <button type="button" class="btn-action" id="action-btn" onclick="handleActionButton()">Отправить</button>
+                        </div>
                     </div>
                 </div>
             </div>
         </div>
     </div>
 
-    <!-- Плавающее окно тикета справа -->
+    <!-- Плавающее окно тикетов у пользователя -->
     <aside id="ticket-floating-window">
         <div class="tfw-header">
             <div>
                 <div class="tfw-title">
-                    <span>Тикет поддержки</span>
+                    <span>Тикеты поддержки</span>
                     <span class="red-dot-badge" id="tfw-header-red-dot"></span>
                 </div>
-                <div class="tfw-subtitle" id="tfw-subtitle">Переписка с администратором</div>
+                <div class="tfw-subtitle" id="tfw-subtitle">Каждый запрос — отдельный тикет</div>
             </div>
             <button type="button" class="drawer-close-btn" onclick="toggleTicketFloatingWindow(false)" title="Закрыть окно">✕</button>
         </div>
 
-        <div class="tfw-meta-bar" id="tfw-meta-bar">
-            <span id="tfw-user-meta">Почта: — • ID: —</span>
-            <span id="tfw-ticket-status-badge" class="status-badge badge-open" style="display:none;">open</span>
+        <div class="tfw-toolbar">
+            <select id="tfw-ticket-select" class="tfw-select" onchange="selectUserTicket(this.value)"></select>
+            <button type="button" class="tfw-new-btn" id="tfw-new-ticket-btn" onclick="startNewUserTicketMode()">+ Новый тикет</button>
         </div>
 
         <div class="tfw-body" id="tfw-body">
             <div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">
-                Напишите сообщение в тикет — бот ответит «Ожидайте ответа», а администратор ответит в этом же окне.
+                Напишите сообщение, чтобы создать новый тикет.
             </div>
         </div>
 
         <div class="tfw-footer">
             <div class="tfw-spam-hint" id="tfw-spam-hint"></div>
             <form id="tfw-form" onsubmit="sendTicketFloatingMessage(event)" style="display:flex; gap:7px; align-items:center;">
-                <input type="text" id="tfw-input" placeholder="Написать в тикет..." maxlength="1200" autocomplete="off" style="flex:1; min-width:0; background:rgba(255,255,255,0.05); border:1px solid var(--border-color); color:#fff; padding:9px 11px; border-radius:10px; font-size:12.5px; outline:none;" />
-                <button type="submit" id="tfw-send-btn" class="btn-action" style="min-width:92px; padding:9px 12px; font-size:12px;">Отправить</button>
+                <input type="text" id="tfw-input" placeholder="Написать в тикет..." maxlength="1200" autocomplete="off" style="flex:1; min-width:0; background:rgba(255,255,255,0.05); border:1px solid var(--border-color); color:#fff; padding:9px 11px; border-radius:12px; font-size:12.5px; outline:none;" />
+                <button type="submit" id="tfw-send-btn" class="btn-action" style="min-width:90px; padding:9px 12px; font-size:12px;">Отправить</button>
             </form>
         </div>
     </aside>
@@ -2392,9 +2257,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             return originalFetch(url, { ...options, headers });
         };
 
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v44') || localStorage.getItem('rubinov_chats_v43') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v44') || localStorage.getItem('rubinov_active_chat_v43') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v44') || localStorage.getItem('rubinov_gemini_ver_v43') || '2.5';
+        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v50') || localStorage.getItem('rubinov_chats_v44') || '[]');
+        let currentChatId = localStorage.getItem('rubinov_active_chat_v50') || localStorage.getItem('rubinov_active_chat_v44') || null;
+        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v50') || localStorage.getItem('rubinov_gemini_ver_v44') || '2.5';
         let selectedFile = null;
         let selectedFileBase64 = null;
         let activeController = null;
@@ -2403,6 +2268,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let loaderTimerInterval = null;
         let allUsersCache = [];
         let adminTicketsCache = [];
+        let myTicketsCache = [];
         let currentFilter = 'all';
         let adminTicketStatusFilter = 'all';
         let adminSearchQuery = '';
@@ -2414,6 +2280,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let adminQueueSort = 'queue';
         let popoverChatId = null;
         let currentUserTicketId = null;
+        let ticketDraftNewMode = false;
         let ticketCooldownTimer = null;
         let ticketCooldownUntil = 0;
         let lastSentTicketText = '';
@@ -2526,7 +2393,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!target) return;
             const nextName = prompt('Новое название чата:', sanitizeChatName(target.name));
             if (nextName === null) return;
-            const clean = nextName.trim().slice(0, 60) || 'Новый диалог';
+            const clean = nextName.trim().slice(0, 60) || 'Новый чат';
             target.name = clean;
             saveState();
             showToast('Название обновлено');
@@ -2556,7 +2423,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             closeChatActionPopover();
             if (!target) return;
             target.messages = [];
-            target.name = 'Новый диалог';
+            target.name = 'Новый чат';
             target.unread = false;
             saveState();
             showToast('Чат очищен');
@@ -2572,17 +2439,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         function applyTicketIndicators(userUnreadCount, adminUnreadCount) {
             const uCount = Math.max(0, Number(userUnreadCount || 0));
             const aCount = Math.max(0, Number(adminUnreadCount || 0));
-            const circleCount = myCurrentStatus === 'admin' ? aCount : uCount;
+
+            if (myCurrentStatus === 'admin') {
+                document.body.classList.add('role-admin');
+                document.body.classList.remove('ticket-window-open');
+            } else {
+                document.body.classList.remove('role-admin');
+            }
 
             const circleDot = document.getElementById('ticket-circle-red-dot');
             if (circleDot) {
-                circleDot.textContent = circleCount > 9 ? '9+' : (circleCount > 0 ? String(circleCount) : '');
-                circleDot.classList.toggle('visible', circleCount > 0);
+                circleDot.textContent = uCount > 9 ? '9+' : (uCount > 0 ? String(uCount) : '');
+                circleDot.classList.toggle('visible', uCount > 0 && myCurrentStatus !== 'admin');
             }
 
             const tfwDot = document.getElementById('tfw-header-red-dot');
             if (tfwDot) {
-                tfwDot.classList.toggle('visible', circleCount > 0);
+                tfwDot.classList.toggle('visible', uCount > 0 && myCurrentStatus !== 'admin');
             }
 
             const adminBtnDot = document.getElementById('admin-btn-red-dot');
@@ -2603,6 +2476,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         }
 
         function toggleTicketFloatingWindow(forceOpen) {
+            if (myCurrentStatus === 'admin') return;
             const shouldOpen = typeof forceOpen === 'boolean'
                 ? forceOpen
                 : !document.body.classList.contains('ticket-window-open');
@@ -2612,101 +2486,121 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
         }
 
-        async function loadFloatingTicketChat() {
+        function startNewUserTicketMode() {
+            ticketDraftNewMode = true;
+            currentUserTicketId = null;
+            const sel = document.getElementById('tfw-ticket-select');
+            if (sel) sel.value = '__new__';
+            renderUserTicketThread(null);
+            document.getElementById('tfw-input')?.focus();
+        }
+
+        function selectUserTicket(val) {
+            if (val === '__new__') {
+                startNewUserTicketMode();
+                return;
+            }
+            ticketDraftNewMode = false;
+            currentUserTicketId = Number(val);
+            const found = myTicketsCache.find(t => Number(t.id) === currentUserTicketId);
+            renderUserTicketThread(found || null);
+        }
+
+        function renderUserTicketThread(ticket) {
             const bodyEl = document.getElementById('tfw-body');
-            const userMetaEl = document.getElementById('tfw-user-meta');
-            const badgeEl = document.getElementById('tfw-ticket-status-badge');
+            const subEl = document.getElementById('tfw-subtitle');
+            const inputEl = document.getElementById('tfw-input');
+            const sendBtn = document.getElementById('tfw-send-btn');
 
             if (!windowCurrentUserEmail) {
-                userMetaEl.textContent = 'Войдите через Google';
-                badgeEl.style.display = 'none';
-                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">Войдите через Google, чтобы открыть тикет.</div>';
+                subEl.textContent = 'Войдите через Google';
+                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">Войдите через Google, чтобы открыть тикеты.</div>';
                 return;
             }
 
-            try {
-                if (myCurrentStatus === 'admin') {
-                    const res = await fetch('/api/admin/tickets?sort=queue');
-                    if (!res.ok) return;
-                    const data = await res.json();
-                    const tickets = data.tickets || [];
-                    const first = tickets.find(t => t.status === 'open') || tickets[0];
-                    if (!first) {
-                        userMetaEl.textContent = `Админ • ${windowCurrentUserEmail}`;
-                        badgeEl.style.display = 'none';
-                        bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0;">Открытых тикетов пока нет.</div>';
-                        return;
-                    }
-                    userMetaEl.textContent = `Тикет #${first.id} • ${first.user_email}`;
-                    badgeEl.style.display = 'inline-block';
-                    badgeEl.textContent = first.status;
-                    badgeEl.className = `status-badge badge-${first.status}`;
-
-                    const detRes = await fetch(`/api/tickets/${first.id}`);
-                    const detData = detRes.ok ? await detRes.json() : { messages: [] };
-                    const msgs = detData.messages || [];
-                    bodyEl.innerHTML = msgs.map(m => {
-                        const cls = m.sender_role === 'admin' ? 'admin' : (m.sender_role === 'bot' ? 'bot' : 'mine');
-                        return `
-                            <div class="tg-bubble ${cls}">
-                                <div class="tg-meta">ID #${m.id || 0} • ${escapeHtml(m.sender)}</div>
-                                <div>${escapeHtml(m.message)}</div>
-                            </div>
-                        `;
-                    }).join('');
-                    bodyEl.scrollTop = bodyEl.scrollHeight;
-                    checkUserStatusRealtime();
-                    return;
+            if (!ticket) {
+                subEl.textContent = `Новый тикет • ${windowCurrentUserEmail}`;
+                if (inputEl) {
+                    inputEl.disabled = false;
+                    inputEl.placeholder = 'Опишите проблему — создастся новый тикет...';
                 }
+                if (sendBtn && Date.now() >= ticketCooldownUntil) sendBtn.disabled = false;
+                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">Напишите сообщение ниже — создастся новый отдельный тикет, а бот ответит «Ожидайте ответа».</div>';
+                return;
+            }
 
+            const isClosed = ticket.status === 'closed';
+            subEl.textContent = `Тикет #${ticket.id} • Статус: ${ticket.status}`;
+            if (inputEl) {
+                inputEl.disabled = isClosed;
+                inputEl.placeholder = isClosed ? 'Тикет закрыт. Нажмите «+ Новый тикет»' : 'Написать в этот тикет...';
+            }
+            if (sendBtn && Date.now() >= ticketCooldownUntil) {
+                sendBtn.disabled = isClosed;
+            }
+
+            const msgs = ticket.messages || [];
+            if (!msgs.length) {
+                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0;">Сообщений пока нет.</div>';
+            } else {
+                bodyEl.innerHTML = msgs.map(m => {
+                    const isMine = m.sender_role === 'user';
+                    const isBot = m.sender_role === 'bot';
+                    const cls = isMine ? 'mine' : (isBot ? 'bot' : 'admin');
+                    const roleLabel = isMine ? 'Вы' : (isBot ? 'Бот' : 'Админ');
+                    return `
+                        <div class="tg-bubble ${cls}">
+                            <div class="tg-meta">${roleLabel} • ID #${m.id || 0} • ${escapeHtml(m.sender)}</div>
+                            <div>${escapeHtml(m.message)}</div>
+                        </div>
+                    `;
+                }).join('');
+            }
+            bodyEl.scrollTop = bodyEl.scrollHeight;
+        }
+
+        async function loadFloatingTicketChat() {
+            if (myCurrentStatus === 'admin') return;
+            const sel = document.getElementById('tfw-ticket-select');
+            if (!windowCurrentUserEmail) {
+                renderUserTicketThread(null);
+                return;
+            }
+            try {
                 await fetch('/api/tickets/my/mark-read', { method: 'POST' }).catch(() => {});
                 const res = await fetch('/api/tickets/my');
                 if (!res.ok) return;
                 const data = await res.json();
-                const tickets = data.tickets || [];
-                const active = tickets.find(t => t.status === 'open') || tickets[0] || null;
+                myTicketsCache = data.tickets || [];
 
-                if (!active) {
-                    currentUserTicketId = null;
-                    userMetaEl.textContent = `Почта: ${windowCurrentUserEmail} • ID: новый`;
-                    badgeEl.style.display = 'none';
-                    bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">Напишите сообщение ниже — система ответит «Ожидайте ответа», а администратор ответит в этом чате.</div>';
-                    checkUserStatusRealtime();
-                    return;
+                if (sel) {
+                    const opts = ['<option value="__new__">+ Новый тикет</option>'];
+                    myTicketsCache.forEach(t => {
+                        const stText = t.status === 'closed' ? 'закрыт' : 'открыт';
+                        opts.push(`<option value="${t.id}">Тикет #${t.id} (${stText})</option>`);
+                    });
+                    sel.innerHTML = opts.join('');
                 }
 
-                currentUserTicketId = active.id;
-                userMetaEl.textContent = `Почта: ${active.user_email} • Тикет #${active.id}`;
-                badgeEl.style.display = 'inline-block';
-                badgeEl.textContent = active.status;
-                badgeEl.className = `status-badge badge-${active.status}`;
-
-                const msgs = active.messages || [];
-                if (!msgs.length) {
-                    bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0;">Сообщений пока нет.</div>';
+                if (ticketDraftNewMode) {
+                    if (sel) sel.value = '__new__';
+                    renderUserTicketThread(null);
                 } else {
-                    bodyEl.innerHTML = msgs.map(m => {
-                        const isMine = m.sender_role === 'user';
-                        const isBot = m.sender_role === 'bot';
-                        const cls = isMine ? 'mine' : (isBot ? 'bot' : 'admin');
-                        const roleLabel = isMine ? 'Вы' : (isBot ? 'Бот' : 'Админ');
-                        return `
-                            <div class="tg-bubble ${cls}">
-                                <div class="tg-meta">${roleLabel} • ID #${m.id || 0} • ${escapeHtml(m.sender)}</div>
-                                <div>${escapeHtml(m.message)}</div>
-                            </div>
-                        `;
-                    }).join('');
+                    const selected = myTicketsCache.find(t => Number(t.id) === Number(currentUserTicketId))
+                        || myTicketsCache.find(t => t.status === 'open')
+                        || myTicketsCache[0]
+                        || null;
+                    currentUserTicketId = selected ? selected.id : null;
+                    if (sel) sel.value = currentUserTicketId ? String(currentUserTicketId) : '__new__';
+                    renderUserTicketThread(selected);
                 }
-                bodyEl.scrollTop = bodyEl.scrollHeight;
                 checkUserStatusRealtime();
-            } catch (e) {
-                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0;">Ошибка загрузки тикета.</div>';
-            }
+            } catch (e) {}
         }
 
         async function sendTicketFloatingMessage(e) {
             e.preventDefault();
+            if (myCurrentStatus === 'admin') return;
             if (!windowCurrentUserEmail) {
                 alert('Войдите через Google.');
                 return;
@@ -2727,32 +2621,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 return;
             }
 
-            if (myCurrentStatus === 'admin') {
-                const res = await fetch('/api/admin/tickets?sort=queue');
-                const data = res.ok ? await res.json() : { tickets: [] };
-                const first = (data.tickets || []).find(t => t.status === 'open') || (data.tickets || [])[0];
-                if (!first) return;
-                const rep = await fetch(`/api/tickets/${first.id}/reply`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ message: text })
-                });
-                if (!rep.ok) {
-                    const err = await rep.json().catch(() => ({ detail: 'Ошибка отправки' }));
-                    showTicketSpamHint(err.detail || 'Ошибка отправки');
-                    return;
-                }
-                lastSentTicketText = norm;
-                input.value = '';
-                startTicketCooldown(4);
-                await loadFloatingTicketChat();
-                checkUserStatusRealtime();
-                return;
-            }
-
-            const endpoint = currentUserTicketId
-                ? `/api/tickets/${currentUserTicketId}/reply`
-                : '/api/tickets/create';
+            const useCreate = ticketDraftNewMode || !currentUserTicketId;
+            const endpoint = useCreate ? '/api/tickets/create' : `/api/tickets/${currentUserTicketId}/reply`;
 
             const res = await fetch(endpoint, {
                 method: 'POST',
@@ -2767,7 +2637,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             }
 
             const data = await res.json().catch(() => ({}));
-            if (data.ticket_id) currentUserTicketId = data.ticket_id;
+            if (data.ticket_id) {
+                currentUserTicketId = data.ticket_id;
+                ticketDraftNewMode = false;
+            }
             lastSentTicketText = norm;
             input.value = '';
             startTicketCooldown(4);
@@ -2777,8 +2650,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         function sanitizeChatName(name) {
             const trimmed = (name || '').trim();
-            if (!trimmed || /^Новый диалог(\s+\d+)?$/i.test(trimmed)) {
-                return 'Новый диалог';
+            if (!trimmed || /^Новый (диалог|чат)(\s+\d+)?$/i.test(trimmed)) {
+                return 'Новый чат';
             }
             return trimmed;
         }
@@ -2786,7 +2659,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         function buildTitleFromFirstSentence(text, hasFile) {
             const clean = (text || '').replace(/\s+/g, ' ').trim();
             if (!clean) {
-                return hasFile ? 'Изображение' : 'Новый диалог';
+                return hasFile ? 'Изображение' : 'Новый чат';
             }
             const match = clean.match(/^[^.!?]+/);
             let firstSentence = (match ? match[0] : clean).trim();
@@ -2808,7 +2681,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         function selectModelVersion(ver) {
             selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v44', selectedModelVersion);
+            localStorage.setItem('rubinov_gemini_ver_v50', selectedModelVersion);
             document.getElementById('btn-ver-25').classList.toggle('active', selectedModelVersion === '2.5');
             document.getElementById('btn-ver-35').classList.toggle('active', selectedModelVersion === '3.5');
             document.getElementById('sidebar-model-label').textContent = `Gemini ${selectedModelVersion} Online`;
@@ -2827,7 +2700,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             } else {
                 const bonusStr = statusDataCache.bonus_requests > 0 ? ` (+${statusDataCache.bonus_requests})` : '';
                 limitEl.textContent = `Запросы: ${statusDataCache.requests_used}/${statusDataCache.daily_limit}${bonusStr}`;
-                limitEl.style.color = '#a1a1aa';
+                limitEl.style.color = '#9aa0a6';
             }
         }
 
@@ -2888,8 +2761,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
                             currentChatId = chats[0].id;
                         }
-                        localStorage.setItem('rubinov_chats_v44', JSON.stringify(chats));
-                        localStorage.setItem('rubinov_active_chat_v44', currentChatId);
+                        localStorage.setItem('rubinov_chats_v50', JSON.stringify(chats));
+                        localStorage.setItem('rubinov_active_chat_v50', currentChatId);
                         renderChats();
                     }
                 }
@@ -2921,7 +2794,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         setInterval(checkUserStatusRealtime, 5000);
         setInterval(() => {
-            if (document.body.classList.contains('ticket-window-open')) {
+            if (document.body.classList.contains('ticket-window-open') && myCurrentStatus !== 'admin') {
                 loadFloatingTicketChat();
             }
         }, 4500);
@@ -2931,7 +2804,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         chats = chats.map(c => ({ ...c, name: sanitizeChatName(c.name), pinned: Boolean(c.pinned), unread: Boolean(c.unread) }));
         if (chats.length === 0) {
-            const initialChat = { id: Date.now().toString(), name: 'Новый диалог', pinned: false, unread: false, messages: [] };
+            const initialChat = { id: Date.now().toString(), name: 'Новый чат', pinned: false, unread: false, messages: [] };
             chats.push(initialChat);
             currentChatId = initialChat.id;
             saveState();
@@ -2942,8 +2815,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         function saveState() {
             sortChatsList();
-            localStorage.setItem('rubinov_chats_v44', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v44', currentChatId);
+            localStorage.setItem('rubinov_chats_v50', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v50', currentChatId);
             renderChats();
         }
 
@@ -3370,7 +3243,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (activeController) activeController.abort();
             stopActiveAnimations();
             const newId = Date.now().toString();
-            const newName = 'Новый диалог';
+            const newName = 'Новый чат';
             const newChat = { id: newId, name: newName, pinned: false, unread: false, messages: [] };
             chats.unshift(newChat);
             currentChatId = newId;
@@ -3404,6 +3277,28 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             handleActionButton();
         }
 
+        function copyBotMessage(text) {
+            navigator.clipboard.writeText(stripColorTagsForStream(text || '')).then(() => {
+                showToast('Ответ скопирован');
+            }).catch(() => {});
+        }
+
+        function regenerateLastPrompt() {
+            if (isGenerating) return;
+            const activeChat = chats.find(c => c.id === currentChatId);
+            if (!activeChat || !activeChat.messages.length) return;
+            let lastUserMsg = '';
+            for (let i = activeChat.messages.length - 1; i >= 0; i--) {
+                if (activeChat.messages[i].role === 'user') {
+                    lastUserMsg = activeChat.messages[i].text || '';
+                    break;
+                }
+            }
+            if (!lastUserMsg) return;
+            document.getElementById('prompt-input').value = lastUserMsg;
+            handleActionButton();
+        }
+
         function enhanceCodeBlocks(container) {
             container.querySelectorAll('pre').forEach(pre => {
                 if (pre.querySelector('.copy-code-btn')) return;
@@ -3434,10 +3329,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 const welcome = document.createElement('div');
                 welcome.className = 'welcome-dashboard';
                 welcome.innerHTML = `
-                    <div class="hero-banner">
-                        <div class="hero-badge">✦ RUBINOV AI</div>
-                        <h1>Чем помочь?</h1>
-                        <p>По умолчанию отвечаю кратко и по делу. Если нужно подробнее или выделить цветом — просто напиши.</p>
+                    <div class="hero-greeting">
+                        <h1>Привет, я Rubinov AI</h1>
+                        <p>Краткие ответы по делу, анализ задач, генерация картинок и выделение цветом по запросу.</p>
                     </div>
                     <div class="quick-prompts-grid">
                         <button type="button" class="quick-prompt-card" onclick="sendQuickPrompt('Какая погода?')">
@@ -3494,6 +3388,27 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     bubble.className = msg.isNotice ? 'msg-bot msg-info-notice' : 'msg-bot';
                     renderMarkdownInto(bubble, msg.text || '');
                     row.appendChild(bubble);
+
+                    if (!msg.isNotice) {
+                        const actions = document.createElement('div');
+                        actions.className = 'bot-actions-bar';
+                        const copyBtn = document.createElement('button');
+                        copyBtn.type = 'button';
+                        copyBtn.className = 'bot-quick-btn';
+                        copyBtn.textContent = 'Копировать';
+                        copyBtn.onclick = () => copyBotMessage(msg.text || '');
+                        actions.appendChild(copyBtn);
+
+                        if (idx === lastBotIdx) {
+                            const regenBtn = document.createElement('button');
+                            regenBtn.type = 'button';
+                            regenBtn.className = 'bot-quick-btn';
+                            regenBtn.textContent = 'Повторить';
+                            regenBtn.onclick = () => regenerateLastPrompt();
+                            actions.appendChild(regenBtn);
+                        }
+                        row.appendChild(actions);
+                    }
                 }
 
                 chatContainer.appendChild(row);
@@ -3515,8 +3430,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 elapsedSec: elapsedSec
             };
             activeChat.messages.push(msgObj);
-            localStorage.setItem('rubinov_chats_v44', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v44', currentChatId);
+            localStorage.setItem('rubinov_chats_v50', JSON.stringify(chats));
+            localStorage.setItem('rubinov_active_chat_v50', currentChatId);
 
             renderMessages(activeChat.messages);
 
@@ -3617,7 +3532,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 .slice(-6)
                 .map(m => ({ role: m.role, text: m.text }));
 
-            const isFirstMessage = activeChat.messages.length === 0 || /^Новый диалог(\s+\d+)?$/i.test((activeChat.name || '').trim());
+            const isFirstMessage = activeChat.messages.length === 0 || /^Новый (диалог|чат)(\s+\d+)?$/i.test((activeChat.name || '').trim());
             if (isFirstMessage) {
                 activeChat.name = buildTitleFromFirstSentence(text, Boolean(selectedFile));
             }
