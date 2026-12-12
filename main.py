@@ -1889,7 +1889,7 @@ async def chat_endpoint(
     )
 
 
-ADMIN_MODALS_HTML = """
+ADMIN_MODALS_HTML = r"""
     <div id="ticket-detail-modal" onclick="if(event.target.id==='ticket-detail-modal') closeTicketDetail()">
         <div class="admin-box" style="max-width:600px; height:78dvh;" onclick="event.stopPropagation()">
             <div class="admin-header">
@@ -2010,7 +2010,7 @@ ADMIN_MODALS_HTML = """
 """
 
 
-HTML_TEMPLATE = """<!DOCTYPE html>
+HTML_TEMPLATE = r"""<!DOCTYPE html>
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
