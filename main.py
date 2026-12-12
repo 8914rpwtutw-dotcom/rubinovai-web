@@ -4,17 +4,18 @@ import time
 import base64
 import hashlib
 import secrets
+import threading
 import urllib.parse
 import traceback
-from datetime import datetime, timezone
-from typing import Optional, List, Dict
+from datetime import datetime, timezone, timedelta
+from typing import Optional, List, Dict, Tuple
 from contextlib import contextmanager
 
 from psycopg2 import pool
 import httpx
 from fastapi import FastAPI, HTTPException, File, Form, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse, StreamingResponse
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from google import genai
@@ -22,41 +23,107 @@ from google.genai import types
 
 app = FastAPI(title="Rubinov AI")
 
-app.add_middleware(ProxyHeadersMiddleware, trusted_hosts=["*"])
+SESSION_SECRET_KEY = os.getenv("SESSION_SECRET_KEY", "").strip()
+if len(SESSION_SECRET_KEY) < 32:
+    raise RuntimeError("SESSION_SECRET_KEY must be configured and contain at least 32 characters.")
+
+PROXY_TRUSTED_HOSTS = [
+    value.strip()
+    for value in os.getenv("PROXY_TRUSTED_HOSTS", "127.0.0.1").split(",")
+    if value.strip()
+]
+if "*" in PROXY_TRUSTED_HOSTS:
+    raise RuntimeError("PROXY_TRUSTED_HOSTS must not contain '*'.")
+
+app.add_middleware(
+    ProxyHeadersMiddleware,
+    trusted_hosts=PROXY_TRUSTED_HOSTS,
+)
 app.add_middleware(
     SessionMiddleware,
-    secret_key=os.getenv("SESSION_SECRET_KEY", "rubinov-ai-prod-secret-key-2026-v8"),
+    secret_key=SESSION_SECRET_KEY,
     https_only=True,
     same_site="lax",
     max_age=60 * 60 * 24 * 30,
 )
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+CORS_ALLOWED_ORIGINS = [
+    value.strip().rstrip("/")
+    for value in os.getenv("CORS_ALLOWED_ORIGINS", "").split(",")
+    if value.strip()
+]
+if CORS_ALLOWED_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ALLOWED_ORIGINS,
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-CSRF-Token"],
+    )
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
 
-SUPER_ADMIN = "8914rpwtutw@gmail.com".lower()
+SUPER_ADMIN = os.getenv("SUPER_ADMIN_EMAIL", "").strip().lower()
+if not SUPER_ADMIN:
+    raise RuntimeError("SUPER_ADMIN_EMAIL must be configured in the environment.")
+
 INITIAL_ADMINS = [
-    "egrandr123123@gmail.com",
-    "gorvov2003@gmail.com",
+    value.strip().lower()
+    for value in os.getenv("INITIAL_ADMINS", "").split(",")
+    if value.strip()
 ]
 
 FREE_DAILY_LIMIT = 50
 GUEST_DAILY_LIMIT = 10
+MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024  # 8 MiB
 
 TICKET_COOLDOWN_SECONDS = 4
 TICKET_MAX_PER_MINUTE = 6
 
-MODEL_MAP = {
-    "2.5": "gemini-2.5-flash",
-    "3.5": "gemini-3.5-flash-lite",
+DEFAULT_MODEL_CATALOG = {
+    "fast": {
+        "id": "gemini-3.5-flash-lite",
+        "label": "Gemini 3.5 Flash-Lite",
+        "description": "Быстрые повседневные задачи и ответы",
+    },
+    "pro": {
+        "id": "gemini-3.8-flash",
+        "label": "Gemini 3.8 Flash",
+        "description": "Сложные задачи, анализ и код",
+    },
 }
+
+
+def load_model_catalog() -> Dict[str, dict]:
+    raw = (os.getenv("RUBINOV_MODELS_JSON") or "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed:
+                cleaned = {}
+                for key, val in parsed.items():
+                    if isinstance(val, dict) and val.get("id"):
+                        cleaned[str(key)] = {
+                            "id": str(val["id"]).strip(),
+                            "label": str(val.get("label") or val["id"]).strip(),
+                            "description": str(val.get("description") or "").strip(),
+                        }
+                if cleaned:
+                    return cleaned
+        except Exception:
+            traceback.print_exc()
+
+    return {
+        "2.5": DEFAULT_MODEL_CATALOG["fast"],
+        "3.5": DEFAULT_MODEL_CATALOG["pro"],
+        "fast": DEFAULT_MODEL_CATALOG["fast"],
+        "pro": DEFAULT_MODEL_CATALOG["pro"],
+    }
+
+
+MODEL_CATALOG = load_model_catalog()
 
 MODE_PROMPTS = {
     "general": "",
@@ -212,6 +279,24 @@ def init_db():
                 """)
 
                 cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS api_rate_limit_windows (
+                        identifier_hash TEXT NOT NULL,
+                        window_start TIMESTAMPTZ NOT NULL,
+                        request_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (identifier_hash, window_start)
+                    )
+                """)
+
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS guest_request_usage (
+                        guest_hash TEXT NOT NULL,
+                        usage_date DATE NOT NULL,
+                        request_count INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (guest_hash, usage_date)
+                    )
+                """)
+
+                cursor.execute("""
                     INSERT INTO users (email, status)
                     VALUES (%s, 'admin')
                     ON CONFLICT (email) DO UPDATE SET status = 'admin'
@@ -230,8 +315,30 @@ def init_db():
 init_pool()
 init_db()
 
-rate_limit_cache: Dict[str, List[float]] = {}
 ticket_spam_cache: Dict[str, dict] = {}
+ACTIVE_STREAMS: Dict[str, threading.Event] = {}
+ACTIVE_STREAMS_LOCK = threading.Lock()
+
+
+def register_stream(stream_id: str) -> threading.Event:
+    ev = threading.Event()
+    with ACTIVE_STREAMS_LOCK:
+        ACTIVE_STREAMS[stream_id] = ev
+    return ev
+
+
+def stop_stream(stream_id: str) -> bool:
+    with ACTIVE_STREAMS_LOCK:
+        ev = ACTIVE_STREAMS.get(stream_id)
+        if ev:
+            ev.set()
+            return True
+    return False
+
+
+def unregister_stream(stream_id: str):
+    with ACTIVE_STREAMS_LOCK:
+        ACTIVE_STREAMS.pop(stream_id, None)
 
 
 def log_admin_action(cursor, admin_email: str, action: str, target: str = ""):
@@ -241,16 +348,179 @@ def log_admin_action(cursor, admin_email: str, action: str, target: str = ""):
     )
 
 
+def _utc_today():
+    return datetime.now(timezone.utc).date()
+
+
+def _guest_hash(request: Request) -> str:
+    guest_id = request.session.get("guest_id")
+    if not guest_id:
+        guest_id = secrets.token_urlsafe(32)
+        request.session["guest_id"] = guest_id
+    return hashlib.sha256(guest_id.encode("utf-8")).hexdigest()
+
+
+def get_guest_requests_used(request: Request) -> int:
+    guest_hash = _guest_hash(request)
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT request_count FROM guest_request_usage WHERE guest_hash = %s AND usage_date = %s",
+                (guest_hash, _utc_today()),
+            )
+            row = cursor.fetchone()
+    return int(row[0]) if row else 0
+
+
+def reserve_guest_request(request: Request):
+    guest_hash = _guest_hash(request)
+    today = _utc_today()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO guest_request_usage (guest_hash, usage_date, request_count)
+                VALUES (%s, %s, 1)
+                ON CONFLICT (guest_hash, usage_date) DO UPDATE
+                SET request_count = guest_request_usage.request_count + 1
+                WHERE guest_request_usage.request_count < %s
+                RETURNING request_count
+                """,
+                (guest_hash, today, GUEST_DAILY_LIMIT),
+            )
+            row = cursor.fetchone()
+    if row is None:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Лимит для гостей ({GUEST_DAILY_LIMIT} запросов) закончился. Войдите через Google.",
+        )
+    return guest_hash, today
+
+
+def refund_guest_request(reservation):
+    if not reservation:
+        return
+    guest_hash, usage_date = reservation
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE guest_request_usage
+                SET request_count = GREATEST(request_count - 1, 0)
+                WHERE guest_hash = %s AND usage_date = %s AND request_count > 0
+                """,
+                (guest_hash, usage_date),
+            )
+
+
+def reserve_free_request(user_email: str):
+    """Atomically reserve a request; returns ('daily', utc_date) or ('bonus', None)."""
+    today = _utc_today().isoformat()
+    clean_email = user_email.strip().lower()
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                UPDATE users
+                SET requests_count = CASE
+                        WHEN last_reset_date IS DISTINCT FROM %s THEN 1
+                        ELSE COALESCE(requests_count, 0) + 1
+                    END,
+                    last_reset_date = %s
+                WHERE email = %s
+                  AND status = 'free'
+                  AND (
+                      last_reset_date IS DISTINCT FROM %s
+                      OR COALESCE(requests_count, 0) < %s
+                  )
+                RETURNING requests_count
+                """,
+                (today, today, clean_email, today, FREE_DAILY_LIMIT),
+            )
+            if cursor.fetchone() is not None:
+                return ("daily", today)
+
+            cursor.execute(
+                """
+                UPDATE users
+                SET bonus_requests = COALESCE(bonus_requests, 0) - 1
+                WHERE email = %s AND status = 'free'
+                  AND COALESCE(bonus_requests, 0) > 0
+                RETURNING bonus_requests
+                """,
+                (clean_email,),
+            )
+            if cursor.fetchone() is not None:
+                return ("bonus", None)
+
+    raise HTTPException(status_code=403, detail="Суточный лимит (50 запросов) исчерпан.")
+
+
+def refund_free_request(user_email: str, reservation):
+    if not reservation:
+        return
+    kind, reservation_date = reservation
+    clean_email = user_email.strip().lower()
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            if kind == "daily":
+                cursor.execute(
+                    """
+                    UPDATE users
+                    SET requests_count = GREATEST(COALESCE(requests_count, 0) - 1, 0)
+                    WHERE email = %s AND last_reset_date = %s
+                    """,
+                    (clean_email, reservation_date),
+                )
+            elif kind == "bonus":
+                cursor.execute(
+                    """
+                    UPDATE users
+                    SET bonus_requests = COALESCE(bonus_requests, 0) + 1
+                    WHERE email = %s
+                    """,
+                    (clean_email,),
+                )
+
+
 def check_rate_limit(identifier: str, max_per_minute: int = 25):
-    now = time.time()
-    timestamps = [t for t in rate_limit_cache.get(identifier, []) if now - t < 60.0]
-    if len(timestamps) >= max_per_minute:
-        raise HTTPException(status_code=429, detail="Слишком частые запросы. Подождите 15 секунд.")
-    timestamps.append(now)
-    rate_limit_cache[identifier] = timestamps
+    if max_per_minute < 1:
+        raise ValueError("max_per_minute must be positive")
+
+    identifier_hash = hashlib.sha256(identifier.encode("utf-8")).hexdigest()
+    now = datetime.now(timezone.utc)
+    window_start = now.replace(second=0, microsecond=0)
+
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO api_rate_limit_windows (identifier_hash, window_start, request_count)
+                VALUES (%s, %s, 1)
+                ON CONFLICT (identifier_hash, window_start) DO UPDATE
+                SET request_count = api_rate_limit_windows.request_count + 1
+                WHERE api_rate_limit_windows.request_count < %s
+                RETURNING request_count
+                """,
+                (identifier_hash, window_start, max_per_minute),
+            )
+            accepted = cursor.fetchone()
+
+            if now.minute % 10 == 0 and now.second < 2:
+                cursor.execute(
+                    "DELETE FROM api_rate_limit_windows WHERE window_start < %s",
+                    (now - timedelta(minutes=15),),
+                )
+
+    if accepted is None:
+        raise HTTPException(status_code=429, detail="Слишком частые запросы. Подождите минуту.")
 
 
 def enforce_ticket_antispam(user_email: str, message_text: str):
+    check_rate_limit(f"ticket:{user_email}", max_per_minute=TICKET_MAX_PER_MINUTE)
+
     now = time.time()
     clean_msg = " ".join((message_text or "").strip().lower().split())
     if len(clean_msg) > 1200:
@@ -278,7 +548,43 @@ def enforce_ticket_antispam(user_email: str, message_text: str):
     }
 
 
-def extract_device_signals(request: Request) -> tuple[str, str]:
+def validate_chat_id(chat_id: str):
+    if not isinstance(chat_id, str) or not chat_id or len(chat_id) > 20 or not chat_id.isdigit():
+        raise HTTPException(status_code=400, detail="Некорректный идентификатор чата.")
+
+
+def ensure_owned_chat(cursor, chat_id: str, user_email: str):
+    validate_chat_id(chat_id)
+    clean_email = user_email.strip().lower()
+    cursor.execute(
+        """
+        INSERT INTO chats (id, user_email, name, updated_at)
+        VALUES (%s, %s, 'Новый чат', CURRENT_TIMESTAMP)
+        ON CONFLICT (id) DO NOTHING
+        """,
+        (chat_id, clean_email),
+    )
+    cursor.execute(
+        "SELECT id FROM chats WHERE id = %s AND user_email = %s FOR UPDATE",
+        (chat_id, clean_email),
+    )
+    if cursor.fetchone() is None:
+        raise HTTPException(status_code=404, detail="Чат не найден.")
+
+
+def detect_image_mime(data: bytes) -> Optional[str]:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def extract_device_signals(request: Request) -> Tuple[str, str]:
     raw_dev = (request.headers.get("X-Device-Id") or request.cookies.get("rubinov_dev_id") or "").strip()[:128]
     raw_fp = (request.headers.get("X-Device-Fp") or "").strip()[:128]
     ua = (request.headers.get("user-agent") or "").strip()
@@ -419,7 +725,7 @@ def _extract_text(response) -> str:
     if not response:
         return ""
     if getattr(response, "text", None):
-        return response.text.strip()
+        return response.text
     parts_text = []
     for cand in getattr(response, "candidates", None) or []:
         content = getattr(cand, "content", None)
@@ -427,7 +733,73 @@ def _extract_text(response) -> str:
             t = getattr(p, "text", None)
             if t:
                 parts_text.append(t)
-    return "\n".join(parts_text).strip()
+    return "".join(parts_text)
+
+
+def _extract_grounding_sources(response) -> Tuple[bool, List[dict]]:
+    sources: List[dict] = []
+    seen_urls = set()
+    search_used = False
+
+    for cand in getattr(response, "candidates", None) or []:
+        gm = getattr(cand, "grounding_metadata", None)
+        if not gm:
+            continue
+
+        queries = getattr(gm, "web_search_queries", None) or []
+        chunks = getattr(gm, "grounding_chunks", None) or []
+        supports = getattr(gm, "grounding_supports", None) or []
+        if queries or chunks or supports:
+            search_used = True
+
+        for ch in chunks:
+            web = getattr(ch, "web", None)
+            if not web:
+                continue
+            uri = (getattr(web, "uri", None) or "").strip()
+            title = (getattr(web, "title", None) or uri or "Источник").strip()
+            pub_date = (
+                getattr(web, "published_time", None)
+                or getattr(web, "publish_date", None)
+                or ""
+            )
+            if uri and uri not in seen_urls:
+                seen_urls.add(uri)
+                sources.append({
+                    "title": title,
+                    "url": uri,
+                    "date": str(pub_date).strip(),
+                })
+
+    return search_used, sources
+
+
+def _build_contents_and_instruction(
+    prompt: str,
+    mode: str,
+    history: Optional[List[dict]] = None,
+    file_bytes: Optional[bytes] = None,
+    mime_type: Optional[str] = None,
+) -> Tuple[str, List[types.Content]]:
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    mode_extra = MODE_PROMPTS.get(mode, "")
+    system_instruction = f"{BASE_SYSTEM_INSTRUCTION}\n{mode_extra}\nТекущая дата и время: {now_str}.".strip()
+
+    contents = []
+    if history:
+        for item in history[-6:]:
+            role = "user" if item.get("role") == "user" else "model"
+            txt = (item.get("text") or "").strip()
+            if txt and not txt.startswith("Сгенерировано по запросу:") and not txt.startswith("**Подсказка:**"):
+                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
+
+    current_parts = []
+    if file_bytes and mime_type:
+        current_parts.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+    if prompt:
+        current_parts.append(types.Part.from_text(text=prompt))
+    contents.append(types.Content(role="user", parts=current_parts))
+    return system_instruction, contents
 
 
 def _friendly_error_message(raw_err: str, model_version: str) -> str:
@@ -457,11 +829,13 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
     if not clean_prompt:
         clean_prompt = "modern sports car"
 
+    model_entry = MODEL_CATALOG.get(model_version) or next(iter(MODEL_CATALOG.values()))
+    m_name = model_entry["id"]
+
     english_prompt = clean_prompt
     if api_keys:
         try:
             client = genai.Client(api_key=api_keys[0])
-            m_name = MODEL_MAP.get(model_version, "gemini-2.5-flash")
             expand_instruction = (
                 "Translate the user's brief image request into a detailed, vivid English prompt for photorealistic AI image generation. "
                 "Describe the exact subject, environment, lighting and camera angle. Output ONLY the final prompt text."
@@ -471,7 +845,7 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
                 contents=[types.Content(role="user", parts=[types.Part.from_text(text=clean_prompt)])],
                 config=types.GenerateContentConfig(system_instruction=expand_instruction, temperature=0.6),
             )
-            expanded = _extract_text(resp)
+            expanded = (_extract_text(resp) or "").strip()
             if expanded and len(expanded) > 5:
                 english_prompt = expanded
         except Exception:
@@ -482,7 +856,7 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
 
     generated_via_imagen = False
     if api_keys:
-        for key in api_keys[:2]:
+        for key in api_keys:
             try:
                 client = genai.Client(api_key=key)
                 img_resp = client.models.generate_images(
@@ -529,88 +903,6 @@ def get_generated_image(filename: str):
     if not os.path.isfile(file_path):
         raise HTTPException(status_code=404, detail="Изображение не найдено.")
     return FileResponse(file_path, media_type="image/png", filename=safe_name)
-
-
-def generate_ai_response(
-    prompt: str,
-    model_version: str = "2.5",
-    mode: str = "general",
-    history: Optional[List[dict]] = None,
-    file_bytes: Optional[bytes] = None,
-    mime_type: Optional[str] = None,
-) -> str:
-    api_keys = get_api_keys()
-
-    lowered = prompt.lower().strip()
-    if lowered.startswith(("нарисуй", "draw", "сгенерируй картинку", "сгенерируй арт", "сгенерируй фото", "нарисуй:")) or lowered.endswith(("нарисуй", "нарисуй картинку", "нарисуй фото")):
-        return generate_image_response(prompt, api_keys, model_version)
-
-    if not api_keys:
-        raise HTTPException(status_code=500, detail="На сервере не настроен API-ключ Gemini.")
-
-    clean_ver = "3.5" if model_version == "3.5" else "2.5"
-    primary_model = MODEL_MAP[clean_ver]
-    fallback_model = MODEL_MAP["2.5"] if clean_ver == "3.5" else MODEL_MAP["3.5"]
-
-    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    mode_extra = MODE_PROMPTS.get(mode, "")
-    system_instruction = f"{BASE_SYSTEM_INSTRUCTION}\n{mode_extra}\nТекущая дата и время: {now_str}.".strip()
-
-    contents = []
-    if history:
-        for item in history[-6:]:
-            role = "user" if item.get("role") == "user" else "model"
-            txt = (item.get("text") or "").strip()
-            if txt and not txt.startswith("Сгенерировано по запросу:") and not txt.startswith("**Подсказка:**"):
-                contents.append(types.Content(role=role, parts=[types.Part.from_text(text=txt)]))
-
-    current_parts = []
-    if file_bytes and mime_type:
-        current_parts.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
-    if prompt:
-        current_parts.append(types.Part.from_text(text=prompt))
-    contents.append(types.Content(role="user", parts=current_parts))
-
-    search_tool = types.Tool(google_search=types.GoogleSearch())
-    last_err = ""
-
-    for m_name in [primary_model, fallback_model]:
-        for api_key in api_keys[:2]:
-            try:
-                client = genai.Client(api_key=api_key)
-                if not file_bytes:
-                    try:
-                        resp = client.models.generate_content(
-                            model=m_name,
-                            contents=contents,
-                            config=types.GenerateContentConfig(
-                                system_instruction=system_instruction,
-                                tools=[search_tool],
-                                temperature=0.65,
-                            ),
-                        )
-                        out_text = _extract_text(resp)
-                        if out_text:
-                            return out_text
-                    except Exception:
-                        pass
-
-                resp = client.models.generate_content(
-                    model=m_name,
-                    contents=contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=system_instruction,
-                        temperature=0.65,
-                    ),
-                )
-                out_text = _extract_text(resp)
-                if out_text:
-                    return out_text
-            except Exception as exc:
-                last_err = str(exc)
-                continue
-
-    raise HTTPException(status_code=502, detail=_friendly_error_message(last_err, clean_ver))
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -732,10 +1024,12 @@ async def auth_google_callback(
         if user_res.status_code != 200:
             raise HTTPException(status_code=400, detail="Не удалось получить данные профиля Google.")
 
-        user_email = (user_res.json().get("email") or "").lower().strip()
+        profile = user_res.json()
+        user_email = (profile.get("email") or "").lower().strip()
+        email_verified = profile.get("email_verified") is True or profile.get("verified_email") is True
 
-    if not user_email:
-        raise HTTPException(status_code=400, detail="Google не вернул адрес электронной почты.")
+    if not user_email or not email_verified:
+        raise HTTPException(status_code=403, detail="Google не подтвердил адрес электронной почты.")
 
     status = get_user_status(user_email, request)
     if status == "banned":
@@ -760,7 +1054,7 @@ def status_check(request: Request):
     bonus_requests = 0
     unread_for_user = 0
     unread_for_admin = 0
-    today = time.strftime("%Y-%m-%d")
+    today = _utc_today().isoformat()
 
     with get_db() as conn:
         with conn.cursor() as cursor:
@@ -785,7 +1079,7 @@ def status_check(request: Request):
                     cursor.execute("SELECT COALESCE(SUM(unread_for_admin), 0) FROM tickets WHERE status = 'open'")
                     unread_for_admin = int(cursor.fetchone()[0] or 0)
             else:
-                requests_used = int(request.cookies.get("guest_requests", "0"))
+                requests_used = get_guest_requests_used(request)
 
     return {
         "status": status,
@@ -834,13 +1128,20 @@ def get_user_chats(request: Request):
 
 @app.post("/api/chats/create")
 async def create_user_chat(request: Request):
-    user_email = request.session.get("user_email")
-    if not user_email or get_user_status(user_email, request) == "banned":
+    user_email = (request.session.get("user_email") or "").strip().lower()
+    if not user_email:
         return {"success": True, "local": True}
     body = await request.json()
     chat_id = str(body.get("id") or int(time.time() * 1000))
-    raw_name = (body.get("name") or "Новый чат").strip()
-    name = ("Новый чат" if raw_name.startswith(("Новый диалог", "Новый чат")) else raw_name)[:60]
+    validate_chat_id(chat_id)
+    if get_user_status(user_email, request) == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован.")
+
+    raw_name = body.get("name")
+    if not isinstance(raw_name, str):
+        raw_name = "Новый чат"
+    clean_raw = raw_name.strip()
+    name = ("Новый чат" if clean_raw.startswith(("Новый диалог", "Новый чат")) else clean_raw)[:60] or "Новый чат"
     pinned = bool(body.get("pinned", False))
 
     with get_db() as conn:
@@ -849,26 +1150,38 @@ async def create_user_chat(request: Request):
                 """
                 INSERT INTO chats (id, user_email, name, pinned, updated_at)
                 VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
-                ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, pinned = EXCLUDED.pinned, updated_at = CURRENT_TIMESTAMP
+                ON CONFLICT (id) DO UPDATE
+                SET name = EXCLUDED.name,
+                    pinned = EXCLUDED.pinned,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE chats.user_email = EXCLUDED.user_email
+                RETURNING id
                 """,
-                (chat_id, user_email.lower(), name, pinned),
+                (chat_id, user_email, name, pinned),
             )
+            if cursor.fetchone() is None:
+                raise HTTPException(status_code=409, detail="Этот идентификатор чата уже занят.")
     return {"success": True, "id": chat_id}
 
 
 @app.post("/api/chats/{chat_id}/meta")
 async def update_chat_meta(chat_id: str, request: Request):
-    user_email = request.session.get("user_email")
+    user_email = (request.session.get("user_email") or "").strip().lower()
     if not user_email:
         return {"success": True, "local": True}
+    validate_chat_id(chat_id)
+    if get_user_status(user_email, request) == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован.")
+
     body = await request.json()
     updates = []
     params = []
 
     if "name" in body:
-        raw_name = (body.get("name") or "Новый чат").strip()[:60] or "Новый чат"
+        raw_name = body.get("name")
+        clean_name = (raw_name if isinstance(raw_name, str) else "Новый чат").strip()[:60] or "Новый чат"
         updates.append("name = %s")
-        params.append(raw_name)
+        params.append(clean_name)
     if "pinned" in body:
         updates.append("pinned = %s")
         params.append(bool(body.get("pinned")))
@@ -879,36 +1192,57 @@ async def update_chat_meta(chat_id: str, request: Request):
     if not updates:
         return {"success": True}
 
-    params.extend([chat_id, user_email.lower()])
+    params.extend([chat_id, user_email])
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
                 f"UPDATE chats SET {', '.join(updates)} WHERE id = %s AND user_email = %s",
                 tuple(params),
             )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Чат не найден.")
     return {"success": True}
 
 
 @app.post("/api/chats/{chat_id}/clear")
 def clear_user_chat(chat_id: str, request: Request):
-    user_email = request.session.get("user_email")
+    user_email = (request.session.get("user_email") or "").strip().lower()
     if not user_email:
-        return {"success": True}
+        return {"success": True, "local": True}
+    validate_chat_id(chat_id)
+    if get_user_status(user_email, request) == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован.")
+
     with get_db() as conn:
         with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT id FROM chats WHERE id = %s AND user_email = %s FOR UPDATE",
+                (chat_id, user_email),
+            )
+            if cursor.fetchone() is None:
+                raise HTTPException(status_code=404, detail="Чат не найден.")
+
             cursor.execute("DELETE FROM chat_messages WHERE chat_id = %s", (chat_id,))
             cursor.execute(
-                "UPDATE chats SET name = 'Новый чат', unread = FALSE, updated_at = CURRENT_TIMESTAMP WHERE id = %s AND user_email = %s",
-                (chat_id, user_email.lower()),
+                """
+                UPDATE chats
+                SET name = 'Новый чат', unread = FALSE, updated_at = CURRENT_TIMESTAMP
+                WHERE id = %s AND user_email = %s
+                """,
+                (chat_id, user_email),
             )
     return {"success": True}
 
 
 @app.post("/api/chats/{chat_id}/pin")
 async def pin_user_chat(chat_id: str, request: Request):
-    user_email = request.session.get("user_email")
+    user_email = (request.session.get("user_email") or "").strip().lower()
     if not user_email:
         return {"success": True, "local": True}
+    validate_chat_id(chat_id)
+    if get_user_status(user_email, request) == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован.")
+
     body = await request.json()
     pinned = bool(body.get("pinned", False))
 
@@ -916,19 +1250,30 @@ async def pin_user_chat(chat_id: str, request: Request):
         with conn.cursor() as cursor:
             cursor.execute(
                 "UPDATE chats SET pinned = %s WHERE id = %s AND user_email = %s",
-                (pinned, chat_id, user_email.lower()),
+                (pinned, chat_id, user_email),
             )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Чат не найден.")
     return {"success": True, "pinned": pinned}
 
 
 @app.delete("/api/chats/{chat_id}")
 def delete_user_chat(chat_id: str, request: Request):
-    user_email = request.session.get("user_email")
+    user_email = (request.session.get("user_email") or "").strip().lower()
     if not user_email:
         return {"success": True}
+    validate_chat_id(chat_id)
+    if get_user_status(user_email, request) == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован.")
+
     with get_db() as conn:
         with conn.cursor() as cursor:
-            cursor.execute("DELETE FROM chats WHERE id = %s AND user_email = %s", (chat_id, user_email.lower()))
+            cursor.execute(
+                "DELETE FROM chats WHERE id = %s AND user_email = %s",
+                (chat_id, user_email),
+            )
+            if cursor.rowcount == 0:
+                raise HTTPException(status_code=404, detail="Чат не найден.")
     return {"success": True}
 
 
@@ -1289,123 +1634,260 @@ def admin_get_tickets(request: Request, sort: str = "queue"):
     }
 
 
+@app.post("/api/chat/stop")
+async def stop_chat_stream(request: Request):
+    body = await request.json()
+    stream_id = str(body.get("stream_id") or "").strip()
+    if not stream_id:
+        return {"stopped": False}
+    stopped = stop_stream(stream_id)
+    return {"stopped": stopped}
+
+
+def _sse_event(payload: dict) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
 @app.post("/api/chat")
 async def chat_endpoint(
     request: Request,
     prompt: str = Form(""),
-    model_version: str = Form("2.5"),
+    model_version: str = Form("fast"),
     mode: str = Form("general"),
     chat_id: str = Form(""),
     history_json: str = Form("[]"),
+    stream_id: str = Form(""),
     file: Optional[UploadFile] = File(None),
 ):
+    guest_reservation = None
+    free_reservation = None
+    clean_email = ""
+    active_stream_id = (stream_id or secrets.token_urlsafe(12)).strip()
+
+    user_email = request.session.get("user_email")
+    clean_email = (user_email or "").lower().strip()
+    client_ip = request.client.host if request.client else "unknown"
+    check_rate_limit(clean_email or client_ip, max_per_minute=25)
+
+    status = get_user_status(user_email, request)
+    if status == "banned":
+        raise HTTPException(status_code=403, detail="Доступ заблокирован.")
+
+    if not prompt.strip() and not file:
+        raise HTTPException(status_code=400, detail="Введите сообщение или прикрепите изображение.")
+
+    if user_email and chat_id:
+        with get_db() as conn:
+            with conn.cursor() as cursor:
+                ensure_owned_chat(cursor, chat_id, clean_email)
+
+    if not user_email:
+        if file:
+            raise HTTPException(status_code=403, detail="Загрузка фото доступна на тарифе VIP.")
+        guest_reservation = reserve_guest_request(request)
+    elif status == "free":
+        if file:
+            raise HTTPException(status_code=403, detail="Анализ фото доступен на тарифе VIP.")
+        free_reservation = reserve_free_request(clean_email)
+
+    file_bytes = None
+    mime_type = None
+    file_name = None
+
     try:
-        user_email = request.session.get("user_email")
-        clean_email = (user_email or "").lower().strip()
-        client_ip = request.client.host if request.client else "unknown"
-        check_rate_limit(clean_email or client_ip, max_per_minute=25)
+        if file:
+            file_bytes = await file.read(MAX_IMAGE_UPLOAD_BYTES + 1)
+            if len(file_bytes) > MAX_IMAGE_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Изображение слишком большое. Максимум — 8 МБ.")
 
-        status = get_user_status(user_email, request)
-        if status == "banned":
-            raise HTTPException(status_code=403, detail="Доступ заблокирован.")
-
-        if not prompt.strip() and not file:
-            raise HTTPException(status_code=400, detail="Введите сообщение или прикрепите изображение.")
-
-        if not user_email:
-            guest_count = int(request.cookies.get("guest_requests", "0"))
-            if guest_count >= GUEST_DAILY_LIMIT:
+            mime_type = detect_image_mime(file_bytes)
+            if mime_type is None:
                 raise HTTPException(
-                    status_code=403,
-                    detail=f"Лимит для гостей ({GUEST_DAILY_LIMIT} запросов) закончился. Войдите через Google, чтобы получить 50 запросов в день.",
+                    status_code=415,
+                    detail="Поддерживаются только PNG, JPEG, GIF и WebP.",
                 )
-            if file:
-                raise HTTPException(status_code=403, detail="Загрузка фото доступна на тарифе VIP.")
-        elif status == "free":
-            if file:
-                raise HTTPException(status_code=403, detail="Анализ фото доступен на тарифе VIP.")
 
-            today = time.strftime("%Y-%m-%d")
-            with get_db() as conn:
-                with conn.cursor() as cursor:
-                    cursor.execute(
-                        "SELECT requests_count, last_reset_date, bonus_requests FROM users WHERE email = %s",
-                        (clean_email,),
-                    )
-                    row = cursor.fetchone()
-                    req_count = row[0] if row else 0
-                    last_date = row[1] if row else ""
-                    bonus_req = row[2] if row else 0
+            raw_name = (file.filename or "image").replace("\\", "/")
+            file_name = os.path.basename(raw_name)[:120] or "image"
+    except Exception:
+        if guest_reservation:
+            refund_guest_request(guest_reservation)
+        if free_reservation:
+            refund_free_request(clean_email, free_reservation)
+        raise
 
-                    if last_date != today:
-                        req_count = 0
-                        cursor.execute(
-                            "UPDATE users SET requests_count = 0, last_reset_date = %s WHERE email = %s",
-                            (today, clean_email),
-                        )
+    try:
+        history = json.loads(history_json) if history_json else []
+    except Exception:
+        history = []
 
-                    if req_count < FREE_DAILY_LIMIT:
-                        cursor.execute(
-                            "UPDATE users SET requests_count = %s WHERE email = %s",
-                            (req_count + 1, clean_email),
-                        )
-                    elif bonus_req > 0:
-                        cursor.execute(
-                            "UPDATE users SET bonus_requests = %s WHERE email = %s",
-                            (bonus_req - 1, clean_email),
-                        )
-                    else:
-                        raise HTTPException(status_code=403, detail="Суточный лимит (50 запросов) исчерпан.")
+    api_keys = get_api_keys()
+    model_entry = MODEL_CATALOG.get(model_version) or next(iter(MODEL_CATALOG.values()))
+    model_id = model_entry["id"]
+    model_label = model_entry["label"]
+    cancel_event = register_stream(active_stream_id)
 
-        file_bytes = await file.read() if file else None
-        mime_type = file.content_type if file else None
-        file_name = file.filename if file else None
+    def event_generator():
+        nonlocal guest_reservation, free_reservation
+        full_text_parts: List[str] = []
+        search_used = False
+        sources: List[dict] = []
+        used_model_id = model_id
+        used_model_label = model_label
+        stream_succeeded = False
 
         try:
-            history = json.loads(history_json) if history_json else []
-        except Exception:
-            history = []
+            yield _sse_event({
+                "type": "meta",
+                "stream_id": active_stream_id,
+                "model_id": used_model_id,
+                "model_label": used_model_label,
+            })
 
-        answer = generate_ai_response(prompt, model_version, mode, history, file_bytes, mime_type)
+            lowered = prompt.lower().strip()
+            is_image_req = lowered.startswith((
+                "нарисуй", "draw", "сгенерируй картинку", "сгенерируй арт", "сгенерируй фото", "нарисуй:"
+            )) or lowered.endswith(("нарисуй", "нарисуй картинку", "нарисуй фото"))
 
-        if user_email and chat_id:
-            chat_title = extract_first_sentence_title(prompt, has_file=bool(file_name))
-            with get_db() as conn:
-                with conn.cursor() as cursor:
-                    cursor.execute(
-                        """
-                        INSERT INTO chats (id, user_email, name, updated_at)
-                        VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
-                        ON CONFLICT (id) DO UPDATE SET
-                            name = CASE
-                                WHEN chats.name LIKE 'Новый %%' THEN EXCLUDED.name
-                                ELSE chats.name
-                            END,
-                            updated_at = CURRENT_TIMESTAMP
-                        """,
-                        (chat_id, clean_email, chat_title),
-                    )
-                    cursor.execute(
-                        "INSERT INTO chat_messages (chat_id, role, text, file_name) VALUES (%s, 'user', %s, %s)",
-                        (chat_id, prompt, file_name),
-                    )
-                    cursor.execute(
-                        "INSERT INTO chat_messages (chat_id, role, text) VALUES (%s, 'bot', %s)",
-                        (chat_id, answer),
-                    )
+            if is_image_req:
+                img_answer = generate_image_response(prompt, api_keys, model_version)
+                full_text_parts.append(img_answer)
+                yield _sse_event({"type": "chunk", "text": img_answer})
+                stream_succeeded = True
+            else:
+                if not api_keys:
+                    raise RuntimeError("На сервере не настроен API-ключ Gemini.")
 
-        json_resp = JSONResponse(content={"response": answer})
-        if not user_email:
-            guest_count = int(request.cookies.get("guest_requests", "0"))
-            json_resp.set_cookie(key="guest_requests", value=str(guest_count + 1), max_age=86400, httponly=False)
+                system_instruction, contents = _build_contents_and_instruction(
+                    prompt=prompt,
+                    mode=mode,
+                    history=history,
+                    file_bytes=file_bytes,
+                    mime_type=mime_type,
+                )
+                search_tool = types.Tool(google_search=types.GoogleSearch())
+                last_err = ""
 
-        return json_resp
+                for api_key in api_keys:
+                    if cancel_event.is_set():
+                        break
+                    try:
+                        client = genai.Client(api_key=api_key)
+                        cfg = types.GenerateContentConfig(
+                            system_instruction=system_instruction,
+                            tools=[search_tool] if not file_bytes else None,
+                            temperature=0.65,
+                        )
+                        chunk_stream = client.models.generate_content_stream(
+                            model=model_id,
+                            contents=contents,
+                            config=cfg,
+                        )
+                        for ch in chunk_stream:
+                            if cancel_event.is_set():
+                                break
+                            ch_text = _extract_text(ch)
+                            if ch_text:
+                                full_text_parts.append(ch_text)
+                                yield _sse_event({"type": "chunk", "text": ch_text})
+                            c_search, c_sources = _extract_grounding_sources(ch)
+                            if c_search:
+                                search_used = True
+                            if c_sources:
+                                existing_urls = {s["url"] for s in sources}
+                                for s in c_sources:
+                                    if s["url"] not in existing_urls:
+                                        existing_urls.add(s["url"])
+                                        sources.append(s)
 
-    except HTTPException:
-        raise
-    except Exception:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail="Сервис временно не отвечает. Попробуйте через пару секунд.")
+                        if not cancel_event.is_set() and "".join(full_text_parts).strip():
+                            stream_succeeded = True
+                            break
+                    except Exception as exc:
+                        last_err = str(exc)
+                        full_text_parts.clear()
+                        sources.clear()
+                        search_used = False
+                        continue
+
+                if not stream_succeeded and not cancel_event.is_set():
+                    raise RuntimeError(_friendly_error_message(last_err, model_version))
+
+            if cancel_event.is_set():
+                if guest_reservation:
+                    refund_guest_request(guest_reservation)
+                    guest_reservation = None
+                if free_reservation:
+                    refund_free_request(clean_email, free_reservation)
+                    free_reservation = None
+                yield _sse_event({"type": "aborted", "text": "Генерация остановлена."})
+                return
+
+            final_answer = "".join(full_text_parts).strip()
+
+            if user_email and chat_id and final_answer:
+                chat_title = extract_first_sentence_title(prompt, has_file=bool(file_name))
+                with get_db() as conn:
+                    with conn.cursor() as cursor:
+                        cursor.execute(
+                            """
+                            INSERT INTO chats (id, user_email, name, updated_at)
+                            VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+                            ON CONFLICT (id) DO UPDATE SET
+                                name = CASE
+                                    WHEN chats.name LIKE 'Новый %%' THEN EXCLUDED.name
+                                    ELSE chats.name
+                                END,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE chats.user_email = EXCLUDED.user_email
+                            RETURNING id
+                            """,
+                            (chat_id, clean_email, chat_title),
+                        )
+                        if cursor.fetchone() is None:
+                            raise HTTPException(status_code=404, detail="Чат не найден.")
+                        cursor.execute(
+                            "INSERT INTO chat_messages (chat_id, role, text, file_name) VALUES (%s, 'user', %s, %s)",
+                            (chat_id, prompt, file_name),
+                        )
+                        cursor.execute(
+                            "INSERT INTO chat_messages (chat_id, role, text) VALUES (%s, 'bot', %s)",
+                            (chat_id, final_answer),
+                        )
+
+            yield _sse_event({
+                "type": "done",
+                "response": final_answer,
+                "model_id": used_model_id,
+                "model_label": used_model_label,
+                "search_used": search_used,
+                "sources": sources,
+            })
+
+        except Exception as exc:
+            if guest_reservation:
+                refund_guest_request(guest_reservation)
+                guest_reservation = None
+            if free_reservation:
+                refund_free_request(clean_email, free_reservation)
+                free_reservation = None
+            traceback.print_exc()
+            yield _sse_event({
+                "type": "error",
+                "detail": str(exc) or "Сервис временно не отвечает. Попробуйте позже.",
+            })
+        finally:
+            unregister_stream(active_stream_id)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 ADMIN_MODALS_HTML = r"""
@@ -1539,6 +2021,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.5.1/dist/purify.min.js"></script>
     <style>
         :root {
             --bg-main: #0d0e11;
@@ -1644,7 +2127,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             backdrop-filter: blur(18px);
         }
         #chat-action-popover { width: 220px; }
-        #model-menu-popover { width: 270px; }
+        #model-menu-popover { width: 280px; }
         #chat-action-popover.open, #model-menu-popover.open { display: flex; flex-direction: column; gap: 4px; }
 
         .model-option-card {
@@ -1915,9 +2398,43 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             color: #f1f3f4; border-radius: 8px 20px 20px 20px; padding: 18px 22px;
             font-size: 14.5px; line-height: 1.68; width: 100%; max-width: 780px; word-break: break-word;
         }
-        .msg-info-notice {
-            background: rgba(25, 26, 32, 0.9); border: 1px solid rgba(255, 255, 255, 0.22);
-            color: #ffffff; border-radius: 16px; padding: 12px 16px; font-size: 13px; line-height: 1.5;
+
+        .grounding-panel {
+            margin-top: 12px; padding-top: 10px;
+            border-top: 1px solid rgba(255, 255, 255, 0.12);
+            display: flex; flex-direction: column; gap: 7px;
+        }
+        .grounding-badge-row {
+            display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+            font-size: 11px; color: var(--text-muted);
+        }
+        .grounding-pill {
+            display: inline-flex; align-items: center; gap: 5px;
+            padding: 3px 9px; border-radius: 999px; font-weight: 700;
+            background: rgba(147, 197, 253, 0.12); color: #93c5fd;
+            border: 1px solid rgba(147, 197, 253, 0.28);
+        }
+        .grounding-pill.knowledge-only {
+            background: rgba(255, 255, 255, 0.05); color: #cbd5e1;
+            border-color: rgba(255, 255, 255, 0.14);
+        }
+        .grounding-sources-list {
+            display: flex; flex-wrap: wrap; gap: 6px;
+        }
+        .grounding-source-link {
+            display: inline-flex; align-items: center; gap: 6px; max-width: 100%;
+            background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.14);
+            color: #e8eaed; text-decoration: none; border-radius: 10px;
+            padding: 5px 10px; font-size: 11.5px; line-height: 1.25;
+        }
+        .grounding-source-link:hover {
+            background: rgba(255, 255, 255, 0.1); border-color: rgba(147, 197, 253, 0.45);
+        }
+        .grounding-source-title {
+            overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 260px;
+        }
+        .grounding-source-date {
+            font-size: 10.5px; color: var(--text-muted); flex-shrink: 0;
         }
 
         .msg-bot h1 { font-size: 21px; font-weight: 800; color: #ffffff; margin: 16px 0 8px 0; line-height: 1.3; letter-spacing: -0.01em; }
@@ -1952,6 +2469,14 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             overflow-x: auto; margin: 12px 0; border: 1px solid rgba(255,255,255,0.14); position: relative;
         }
         .msg-bot pre code { background: transparent; padding: 0; color: #f4f4f5; font-size: 12.5px; line-height: 1.55; }
+        .msg-bot img {
+            display: block;
+            max-width: 100%;
+            height: auto;
+            border-radius: 14px;
+            margin: 10px 0;
+            border: 1px solid var(--border-color);
+        }
 
         .bot-actions-bar { display: flex; gap: 6px; margin-top: 8px; padding-left: 2px; flex-wrap: wrap; }
         .bot-quick-btn {
@@ -2093,19 +2618,19 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     <div id="toast-container"><div class="toast" id="toast-msg">Готово</div></div>
 
     <div id="model-menu-popover" onclick="event.stopPropagation()">
-        <button type="button" class="model-option-card" id="mopt-25" onclick="selectModelVersion('2.5'); closeModelPopover();">
+        <button type="button" class="model-option-card" id="mopt-fast" onclick="selectModelVersion('fast'); closeModelPopover();">
             <div class="model-opt-top">
-                <span>Gemini 2.5</span>
-                <span id="mopt-check-25" style="font-size:11px; color:#6ee7b7;">Выбрана</span>
+                <span>Gemini 3.5 Flash-Lite</span>
+                <span id="mopt-check-fast" style="font-size:11px; color:#6ee7b7;">Выбрана</span>
             </div>
-            <div class="model-opt-desc">Быстрые повседневные запросы</div>
+            <div class="model-opt-desc">Быстрые повседневные задачи и ответы</div>
         </button>
-        <button type="button" class="model-option-card" id="mopt-35" onclick="selectModelVersion('3.5'); closeModelPopover();">
+        <button type="button" class="model-option-card" id="mopt-pro" onclick="selectModelVersion('pro'); closeModelPopover();">
             <div class="model-opt-top">
-                <span>Продвинутая модель</span>
-                <span id="mopt-check-35" style="font-size:11px; color:#6ee7b7; display:none;">Выбрана</span>
+                <span>Gemini 3.8 Flash</span>
+                <span id="mopt-check-pro" style="font-size:11px; color:#6ee7b7; display:none;">Выбрана</span>
             </div>
-            <div class="model-opt-desc">Сложные задачи и глубокий анализ</div>
+            <div class="model-opt-desc">Сложные задачи, анализ и код</div>
         </button>
     </div>
 
@@ -2169,7 +2694,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         <div class="sidebar-footer">
             USER_AUTH_BLOCK
             <div class="footer-info">
-                <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 2.5</span></div>
+                <div style="display:flex; align-items:center; gap:6px;"><span class="status-dot"></span><span id="sidebar-model-label">Gemini 3.5 Flash-Lite</span></div>
             </div>
         </div>
     </div>
@@ -2184,48 +2709,68 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             </div>
             <div class="header-right">
                 <button type="button" class="model-selector-btn" id="active-model-badge" onclick="event.stopPropagation(); openModelPopover(this)">
-                    <span>Gemini 2.5</span>
+                    <span>Gemini 3.5 Flash-Lite</span>
                     <span style="font-size:10px; opacity:0.75;">▾</span>
                 </button>
             </div>
         </div>
 
-        <div id="chat-container"></div>
+        <div id="chat-container">
+            <div class="welcome-dashboard" id="welcome-dashboard">
+                <div class="hero-greeting">
+                    <h1>Чем я могу помочь сегодня?</h1>
+                    <p>Пишите вопросы, анализируйте задачи, генерируйте код и изображения в едином пространстве Rubinov AI.</p>
+                </div>
+                <div class="quick-prompts-grid">
+                    <button type="button" class="quick-prompt-card" onclick="useQuickPrompt('Объясни сложное простыми словами: как работают нейросети и трансформеры?')">
+                        <strong>Объяснить тему</strong>
+                        <span>Разбор сложного простыми словами с примерами</span>
+                    </button>
+                    <button type="button" class="quick-prompt-card" onclick="useQuickPrompt('Напиши чистый скрипт на Python с пояснениями и обработкой ошибок')">
+                        <strong>Написать код</strong>
+                        <span>Структурированный код с комментариями и рисками</span>
+                    </button>
+                    <button type="button" class="quick-prompt-card" onclick="useQuickPrompt('Сравни плюсы и минусы монолита и микросервисов в таблице')">
+                        <strong>Сравнить в таблице</strong>
+                        <span>Наглядное сопоставление параметров и решений</span>
+                    </button>
+                    <button type="button" class="quick-prompt-card" onclick="useQuickPrompt('Нарисуй футуристичный город будущего в закатном свете, детальный арт')">
+                        <strong>Сгенерировать арт</strong>
+                        <span>Создание изображения по текстовому описанию</span>
+                    </button>
+                </div>
+            </div>
+        </div>
 
         <div id="input-wrapper">
             <div class="input-area-max">
+                <div id="file-info-bar">
+                    <span id="file-name-label"></span>
+                    <button type="button" onclick="clearSelectedFile()" title="Убрать файл">✕</button>
+                </div>
                 <div id="input-container">
-                    <div id="file-info-bar">
-                        <span id="file-name-text">Файл прикреплен</span>
-                        <button type="button" onclick="removeSelectedFile()">✕</button>
-                    </div>
                     <div class="input-top-row">
-                        <input type="text" id="prompt-input" placeholder="Спросите Rubinov AI..." onkeydown="handleKeyPress(event)" />
+                        <input type="text" id="prompt-input" placeholder="Спросите что-нибудь или опишите задачу..." autocomplete="off" onkeydown="handleInputKeyDown(event)" />
                     </div>
                     <div class="input-bottom-row">
                         <div class="input-tools-left">
-                            <input type="file" id="file-input" accept="image/*" style="display: none;" onchange="handleFileSelect(event)" />
-                            <button type="button" class="mini-btn" onclick="checkFilePermissionAndOpen()" title="Загрузить фото">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
-                                <span>Фото</span>
+                            <input type="file" id="file-input" accept="image/png,image/jpeg,image/gif,image/webp" style="display:none" onchange="handleFileSelected(event)" />
+                            <button type="button" class="mini-btn" onclick="document.getElementById('file-input').click()" title="Прикрепить изображение (до 8 МБ)">
+                                <span>📎</span><span>Фото</span>
                             </button>
-                            <button type="button" class="mini-btn" onclick="triggerImageGenerationPrompt()" title="Создать картинку">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>
-                                <span>Картинка</span>
+                            <button type="button" class="mini-btn" id="voice-btn" onclick="toggleVoiceInput()" title="Голосовой ввод">
+                                <span>🎤</span><span id="voice-label">Голос</span>
                             </button>
-                            <select id="mode-select" class="mode-select" onchange="selectChatMode(this.value)" title="Режим работы">
-                                <option value="general">Обычный режим</option>
-                                <option value="code">Программирование</option>
+                            <select id="mode-select" class="mode-select" onchange="selectedMode = this.value" title="Режим работы">
+                                <option value="general">Обычный</option>
+                                <option value="code">Код</option>
                                 <option value="study">Обучение</option>
                                 <option value="docs">Документы</option>
                                 <option value="translate">Перевод</option>
                             </select>
                         </div>
                         <div class="input-tools-right">
-                            <button type="button" class="mini-btn" id="voice-input-btn" onclick="toggleVoiceInput()" title="Голосовой ввод">
-                                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>
-                            </button>
-                            <button type="button" class="btn-action" id="action-btn" onclick="handleActionButton()">Отправить</button>
+                            <button type="button" class="btn-action" id="action-btn" onclick="handleActionClick()">Отправить</button>
                         </div>
                     </div>
                 </div>
@@ -2233,689 +2778,220 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         </div>
     </div>
 
-    <aside id="ticket-floating-window">
+    <div id="ticket-floating-window">
         <div class="tfw-header">
             <div>
                 <div class="tfw-title">
-                    <span>Тикеты поддержки</span>
-                    <span class="red-dot-badge" id="tfw-header-red-dot"></span>
+                    <span>Поддержка Rubinov AI</span>
+                    <span class="red-alert-badge" id="tfw-unread-badge">0</span>
                 </div>
-                <div class="tfw-subtitle" id="tfw-subtitle">Каждый запрос — отдельный тикет</div>
+                <div class="tfw-subtitle" id="tfw-subtitle">Обращения в поддержку</div>
             </div>
-            <button type="button" class="drawer-close-btn" onclick="toggleTicketFloatingWindow(false)" title="Закрыть">✕</button>
+            <button type="button" class="drawer-close-btn" onclick="toggleTicketFloatingWindow()">✕</button>
         </div>
 
         <div class="tfw-toolbar">
-            <select id="tfw-ticket-select" class="tfw-select" onchange="selectUserTicket(this.value)"></select>
-            <select id="tfw-category-select" class="tfw-select" title="Категория обращения">
-                <option value="Общий вопрос">Общий вопрос</option>
-                <option value="Ошибка / баг">Ошибка / баг</option>
-                <option value="Аккаунт и доступ">Аккаунт и доступ</option>
-                <option value="Предложение">Предложение</option>
+            <select id="tfw-ticket-select" class="tfw-select" onchange="selectUserTicket(this.value)">
+                <option value="">Загрузка...</option>
             </select>
-            <button type="button" class="tfw-new-btn" onclick="startNewUserTicketMode()">+ Новый</button>
+            <button type="button" class="tfw-new-btn" onclick="startNewTicketDraft()">+ Новый тикет</button>
         </div>
 
-        <div class="tfw-body" id="tfw-body"></div>
+        <div class="tfw-body" id="tfw-messages-body"></div>
 
         <div class="tfw-footer">
             <div class="tfw-spam-hint" id="tfw-spam-hint"></div>
-            <form id="tfw-form" onsubmit="sendTicketFloatingMessage(event)" style="display:flex; gap:7px; align-items:center;">
-                <input type="text" id="tfw-input" placeholder="Написать в поддержку..." maxlength="1200" autocomplete="off" style="flex:1; min-width:0; background:rgba(255,255,255,0.05); border:1px solid var(--border-color); color:#fff; padding:9px 11px; border-radius:12px; font-size:12.5px; outline:none;" />
-                <button type="submit" id="tfw-send-btn" class="btn-action" style="min-width:90px; padding:9px 12px; font-size:12px;">Отправить</button>
+            <form onsubmit="sendFloatingTicketMessage(event)" style="display:flex; flex-direction:column; gap:7px;">
+                <select id="tfw-category-select" class="tfw-select" style="max-width:100%;">
+                    <option value="Общий вопрос">Общий вопрос</option>
+                    <option value="Оплата и VIP">Оплата и VIP</option>
+                    <option value="Ошибка / Баг">Ошибка / Баг</option>
+                    <option value="Предложение">Предложение</option>
+                </select>
+                <div style="display:flex; gap:6px;">
+                    <input type="text" id="tfw-input" placeholder="Напишите сообщение..." style="flex:1; background:rgba(0,0,0,0.45); border:1px solid var(--border-color); color:#fff; padding:8px 11px; border-radius:11px; font-size:12px; outline:none;" />
+                    <button type="submit" class="btn-action" id="tfw-send-btn" style="min-width:74px; padding:8px 11px;">Отправить</button>
+                </div>
             </form>
         </div>
-    </aside>
+    </div>
 
     <script>
-        if (window.marked && typeof window.marked.setOptions === 'function') {
-            window.marked.setOptions({
-                gfm: true,
-                breaks: true,
-                mangle: false,
-                headerIds: false
-            });
-        }
+        const STORAGE_CHATS_KEY = 'rubinov_ai_chats_v5';
+        const STORAGE_ACTIVE_CHAT_KEY = 'rubinov_ai_active_chat_v5';
+        const STORAGE_MODEL_KEY = 'rubinov_ai_model_v6';
+        const ALLOWED_IMAGE_DATA_RE = /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+        const ALLOWED_SOURCE_URL_RE = /^https?:\/\//i;
 
-        function getOrCreateDeviceSignals() {
-            let devId = localStorage.getItem('rubinov_device_id_v1');
-            if (!devId) {
-                devId = 'dev_' + Math.random().toString(36).slice(2) + '_' + Date.now().toString(36);
-                localStorage.setItem('rubinov_device_id_v1', devId);
-            }
-            document.cookie = `rubinov_dev_id=${encodeURIComponent(devId)}; path=/; max-age=31536000; SameSite=Lax`;
-            const rawFp = [
-                screen.width + 'x' + screen.height,
-                navigator.language || '',
-                Intl.DateTimeFormat().resolvedOptions().timeZone || '',
-                navigator.platform || ''
-            ].join('|');
-            let hash = 0;
-            for (let i = 0; i < rawFp.length; i++) {
-                hash = ((hash << 5) - hash) + rawFp.charCodeAt(i);
-                hash |= 0;
-            }
-            return { devId, fpHash: 'fp_' + Math.abs(hash).toString(16) };
-        }
-
-        const DEVICE_SIGNALS = getOrCreateDeviceSignals();
-        const originalFetch = window.fetch.bind(window);
-        window.fetch = function(url, options = {}) {
-            const headers = new Headers(options.headers || {});
-            headers.set('X-Device-Id', DEVICE_SIGNALS.devId);
-            headers.set('X-Device-Fp', DEVICE_SIGNALS.fpHash);
-            return originalFetch(url, { ...options, headers });
-        };
-
-        let chats = JSON.parse(localStorage.getItem('rubinov_chats_v60') || localStorage.getItem('rubinov_chats_v50') || '[]');
-        let currentChatId = localStorage.getItem('rubinov_active_chat_v60') || localStorage.getItem('rubinov_active_chat_v50') || null;
-        let selectedModelVersion = localStorage.getItem('rubinov_gemini_ver_v60') || '2.5';
-        let selectedChatMode = localStorage.getItem('rubinov_chat_mode_v60') || 'general';
+        let chats = [];
+        let activeChatId = null;
+        const rawSavedModel = localStorage.getItem(STORAGE_MODEL_KEY) || localStorage.getItem('rubinov_ai_model_v5') || 'fast';
+        let selectedModelVersion = rawSavedModel === 'pro' || rawSavedModel === '3.5' ? 'pro' : 'fast';
+        let selectedMode = 'general';
         let selectedFile = null;
-        let selectedFileBase64 = null;
-        let activeController = null;
+        let selectedFileDataUrl = null;
         let isGenerating = false;
-        let streamInterval = null;
-        let loaderTimerInterval = null;
-        let allUsersCache = [];
-        let adminTicketsCache = [];
-        let myTicketsCache = [];
-        let currentFilter = 'all';
-        let adminTicketStatusFilter = 'all';
-        let adminSearchQuery = '';
-        let myCurrentStatus = 'guest';
-        let windowCurrentUserEmail = '';
-        let statusDataCache = { requests_used: 0, daily_limit: 50, bonus_requests: 0, unread_for_user: 0, unread_for_admin: 0 };
+        let abortController = null;
+        let activeStreamId = null;
+        let popoverTargetChatId = null;
+        let isAuthenticated = false;
+        let currentUserStatus = 'guest';
+        let currentUserEmail = '';
+        let userTickets = [];
         let activeTicketId = null;
-        let activeTicketStatus = 'open';
+        let isDraftingNewTicket = false;
+        let adminUsersCache = [];
+        let adminUserFilter = 'all';
+        let adminTicketsCache = [];
+        let adminTicketStatusFilter = 'all';
         let adminQueueSort = 'queue';
-        let popoverChatId = null;
-        let currentUserTicketId = null;
-        let ticketDraftNewMode = false;
-        let ticketCooldownTimer = null;
-        let ticketCooldownUntil = 0;
-        let lastSentTicketText = '';
-        let speechRecognition = null;
-        let isRecordingVoice = false;
+        let activeAdminTicketDetailId = null;
+        let activeAdminTicketStatus = 'open';
+        let recognition = null;
+        let isRecording = false;
+        let lastSpokenText = '';
 
-        const SUPER_ADMIN_EMAIL = "8914rpwtutw@gmail.com".toLowerCase();
-
-        function showToast(text) {
-            const container = document.getElementById('toast-container');
-            document.getElementById('toast-msg').textContent = text;
-            container.classList.add('active');
-            setTimeout(() => container.classList.remove('active'), 2400);
+        function showToast(msg) {
+            const box = document.getElementById('toast-container');
+            const el = document.getElementById('toast-msg');
+            el.textContent = msg;
+            box.classList.add('active');
+            clearTimeout(window.__toastTimer);
+            window.__toastTimer = setTimeout(() => box.classList.remove('active'), 2600);
         }
 
-        function openModelPopover(anchorEl) {
-            closeChatActionPopover();
-            const pop = document.getElementById('model-menu-popover');
-            if (pop.classList.contains('open')) {
-                pop.classList.remove('open');
-                return;
-            }
-            const rect = anchorEl.getBoundingClientRect();
-            pop.classList.add('open');
-            pop.style.left = `${Math.max(12, rect.right - 270)}px`;
-            pop.style.top = `${rect.bottom + 8}px`;
+        function escapeHtml(str) {
+            return String(str || '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;');
         }
 
-        function closeModelPopover() {
-            document.getElementById('model-menu-popover')?.classList.remove('open');
-        }
-
-        function selectChatMode(mode) {
-            selectedChatMode = mode || 'general';
-            localStorage.setItem('rubinov_chat_mode_v60', selectedChatMode);
-            const sel = document.getElementById('mode-select');
-            if (sel) sel.value = selectedChatMode;
-        }
-
-        function startModeFromCard(mode, placeholderText) {
-            selectChatMode(mode);
-            const input = document.getElementById('prompt-input');
-            input.placeholder = placeholderText;
-            input.focus();
-            showToast(`Включён режим: ${document.getElementById('mode-select').selectedOptions[0].text}`);
-        }
-
-        function toggleVoiceInput() {
-            const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRec) {
-                showToast('Голосовой ввод не поддерживается в этом браузере');
-                return;
-            }
-            const btn = document.getElementById('voice-input-btn');
-            if (isRecordingVoice && speechRecognition) {
-                speechRecognition.stop();
-                return;
-            }
-            speechRecognition = new SpeechRec();
-            speechRecognition.lang = 'ru-RU';
-            speechRecognition.interimResults = false;
-            speechRecognition.onstart = () => {
-                isRecordingVoice = true;
-                btn.classList.add('recording');
-                showToast('Говорите...');
-            };
-            speechRecognition.onresult = (event) => {
-                const transcript = event.results[0][0].transcript;
-                const input = document.getElementById('prompt-input');
-                input.value = (input.value ? input.value + ' ' : '') + transcript;
-            };
-            speechRecognition.onend = () => {
-                isRecordingVoice = false;
-                btn.classList.remove('recording');
-            };
-            speechRecognition.onerror = () => {
-                isRecordingVoice = false;
-                btn.classList.remove('recording');
-            };
-            speechRecognition.start();
-        }
-
-        function speakText(text) {
-            if (!('speechSynthesis' in window)) {
-                showToast('Озвучивание не поддерживается');
-                return;
-            }
-            window.speechSynthesis.cancel();
-            const utter = new SpeechSynthesisUtterance(stripColorTagsForStream(text || '').replace(/[*#`]/g, ''));
-            utter.lang = 'ru-RU';
-            window.speechSynthesis.speak(utter);
-            showToast('Озвучиваю ответ');
-        }
-
-        function showTicketSpamHint(text) {
-            const hint = document.getElementById('tfw-spam-hint');
-            if (!hint) return;
-            hint.textContent = text;
-            hint.style.display = text ? 'block' : 'none';
-            if (text) {
-                setTimeout(() => {
-                    if (hint.textContent === text) hint.style.display = 'none';
-                }, 3500);
-            }
-        }
-
-        function startTicketCooldown(seconds = 4) {
-            ticketCooldownUntil = Date.now() + seconds * 1000;
-            const btn = document.getElementById('tfw-send-btn');
-            if (ticketCooldownTimer) clearInterval(ticketCooldownTimer);
-
-            const tick = () => {
-                const left = Math.ceil((ticketCooldownUntil - Date.now()) / 1000);
-                if (!btn) return;
-                if (left > 0) {
-                    btn.disabled = true;
-                    btn.textContent = `${left} сек...`;
-                } else {
-                    btn.disabled = false;
-                    btn.textContent = 'Отправить';
-                    clearInterval(ticketCooldownTimer);
-                    ticketCooldownTimer = null;
-                }
-            };
-            tick();
-            ticketCooldownTimer = setInterval(tick, 250);
-        }
-
-        function closeChatActionPopover() {
-            popoverChatId = null;
-            document.getElementById('chat-action-popover')?.classList.remove('open');
-        }
-
-        document.addEventListener('click', () => {
-            closeChatActionPopover();
-            closeModelPopover();
-        });
-
-        function openChatActionPopover(chatId, anchorEl) {
-            closeModelPopover();
-            const pop = document.getElementById('chat-action-popover');
-            if (popoverChatId === chatId && pop.classList.contains('open')) {
-                closeChatActionPopover();
-                return;
-            }
-            const target = chats.find(c => c.id === chatId);
-            if (!target) return;
-
-            popoverChatId = chatId;
-            document.getElementById('cmenu-pin-label').textContent = target.pinned ? 'Открепить' : 'Закрепить';
-            document.getElementById('cmenu-unread-label').textContent = target.unread ? 'Отметить прочитанным' : 'Отметить непрочитанным';
-            document.getElementById('cmenu-delete').style.display = chats.length > 1 ? 'flex' : 'none';
-
-            const rect = anchorEl.getBoundingClientRect();
-            pop.classList.add('open');
-            let left = rect.right + 6;
-            if (left + 220 > window.innerWidth - 12) left = Math.max(12, rect.left - 224);
-            let top = rect.top;
-            if (top + 260 > window.innerHeight - 12) top = Math.max(12, window.innerHeight - 272);
-            pop.style.left = `${left}px`;
-            pop.style.top = `${top}px`;
-        }
-
-        function menuExportChat() {
-            const target = chats.find(c => c.id === popoverChatId);
-            closeChatActionPopover();
-            if (!target) return;
-            const content = `${sanitizeChatName(target.name)}\n\n` + (target.messages || [])
-                .map(m => `[${m.role === 'user' ? 'Вы' : 'Rubinov AI'}]\n${stripColorTagsForStream(m.text || '')}`)
-                .join('\n\n---\n\n');
-            const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `${sanitizeChatName(target.name).slice(0, 30)}.txt`;
-            a.click();
-            URL.revokeObjectURL(url);
-            showToast('Переписка экспортирована');
-        }
-
-        function menuShareChat() {
-            const target = chats.find(c => c.id === popoverChatId);
-            closeChatActionPopover();
-            if (!target) return;
-            const shareText = `${sanitizeChatName(target.name)}\n\n` + (target.messages || [])
-                .map(m => `${m.role === 'user' ? 'Вы' : 'Rubinov AI'}: ${stripColorTagsForStream(m.text || '')}`)
-                .join('\n\n');
-            navigator.clipboard.writeText(shareText || window.location.href).then(() => {
-                showToast('Чат скопирован в буфер обмена');
-            }).catch(() => {});
-        }
-
-        function menuTogglePinChat() {
-            const id = popoverChatId;
-            closeChatActionPopover();
-            if (id) togglePinChat(id);
-        }
-
-        function menuRenameChat() {
-            const target = chats.find(c => c.id === popoverChatId);
-            closeChatActionPopover();
-            if (!target) return;
-            const nextName = prompt('Новое название чата:', sanitizeChatName(target.name));
-            if (nextName === null) return;
-            const clean = nextName.trim().slice(0, 60) || 'Новый чат';
-            target.name = clean;
-            saveState();
-            showToast('Название обновлено');
-            fetch(`/api/chats/${target.id}/meta`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name: clean })
-            }).catch(() => {});
-        }
-
-        function menuToggleUnreadChat() {
-            const target = chats.find(c => c.id === popoverChatId);
-            closeChatActionPopover();
-            if (!target) return;
-            target.unread = !target.unread;
-            saveState();
-            fetch(`/api/chats/${target.id}/meta`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ unread: target.unread })
-            }).catch(() => {});
-        }
-
-        function menuClearChat() {
-            const target = chats.find(c => c.id === popoverChatId);
-            closeChatActionPopover();
-            if (!target) return;
-            target.messages = [];
-            target.name = 'Новый чат';
-            target.unread = false;
-            saveState();
-            showToast('Чат очищен');
-            fetch(`/api/chats/${target.id}/clear`, { method: 'POST' }).catch(() => {});
-        }
-
-        function menuDeleteChat() {
-            const id = popoverChatId;
-            closeChatActionPopover();
-            if (id && chats.length > 1) deleteChat(id);
-        }
-
-        function applyTicketIndicators(userUnreadCount, adminUnreadCount) {
-            const uCount = Math.max(0, Number(userUnreadCount || 0));
-            const aCount = Math.max(0, Number(adminUnreadCount || 0));
-
-            if (myCurrentStatus === 'admin') {
-                document.body.classList.add('role-admin');
-                document.body.classList.remove('ticket-window-open');
-            } else {
-                document.body.classList.remove('role-admin');
-            }
-
-            const circleDot = document.getElementById('ticket-circle-red-dot');
-            if (circleDot) {
-                circleDot.textContent = uCount > 9 ? '9+' : (uCount > 0 ? String(uCount) : '');
-                circleDot.classList.toggle('visible', uCount > 0 && myCurrentStatus !== 'admin');
-            }
-
-            const tfwDot = document.getElementById('tfw-header-red-dot');
-            if (tfwDot) tfwDot.classList.toggle('visible', uCount > 0 && myCurrentStatus !== 'admin');
-
-            const adminBtnDot = document.getElementById('admin-btn-red-dot');
-            if (adminBtnDot) adminBtnDot.classList.toggle('visible', aCount > 0 && myCurrentStatus === 'admin');
-
-            const adminBadge = document.getElementById('admin-tab-ticket-badge');
-            if (adminBadge) {
-                adminBadge.textContent = String(aCount);
-                adminBadge.classList.toggle('visible', aCount > 0 && myCurrentStatus === 'admin');
-            }
-        }
-
-        function toggleTicketFloatingWindow(forceOpen) {
-            if (myCurrentStatus === 'admin') return;
-            const shouldOpen = typeof forceOpen === 'boolean'
-                ? forceOpen
-                : !document.body.classList.contains('ticket-window-open');
-            document.body.classList.toggle('ticket-window-open', shouldOpen);
-            if (shouldOpen) loadFloatingTicketChat();
-        }
-
-        function startNewUserTicketMode() {
-            ticketDraftNewMode = true;
-            currentUserTicketId = null;
-            const sel = document.getElementById('tfw-ticket-select');
-            if (sel) sel.value = '__new__';
-            renderUserTicketThread(null);
-            document.getElementById('tfw-input')?.focus();
-        }
-
-        function selectUserTicket(val) {
-            if (val === '__new__') {
-                startNewUserTicketMode();
-                return;
-            }
-            ticketDraftNewMode = false;
-            currentUserTicketId = Number(val);
-            const found = myTicketsCache.find(t => Number(t.id) === currentUserTicketId);
-            renderUserTicketThread(found || null);
-        }
-
-        function renderUserTicketThread(ticket) {
-            const bodyEl = document.getElementById('tfw-body');
-            const subEl = document.getElementById('tfw-subtitle');
-            const inputEl = document.getElementById('tfw-input');
-            const sendBtn = document.getElementById('tfw-send-btn');
-
-            if (!windowCurrentUserEmail) {
-                subEl.textContent = 'Войдите через Google';
-                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">Войдите через Google, чтобы открыть тикеты.</div>';
-                return;
-            }
-
-            if (!ticket) {
-                subEl.textContent = `Новый тикет • ${windowCurrentUserEmail}`;
-                if (inputEl) {
-                    inputEl.disabled = false;
-                    inputEl.placeholder = 'Опишите проблему — создастся новый тикет...';
-                }
-                if (sendBtn && Date.now() >= ticketCooldownUntil) sendBtn.disabled = false;
-                bodyEl.innerHTML = '<div style="color:var(--text-muted); font-size:12px; text-align:center; margin:auto 0; padding:16px;">Выберите категорию и напишите сообщение — создастся новый тикет.</div>';
-                return;
-            }
-
-            const isClosed = ticket.status === 'closed';
-            subEl.textContent = `Тикет #${ticket.id} (${ticket.category || 'Общий'}) • ${ticket.status}`;
-            if (inputEl) {
-                inputEl.disabled = isClosed;
-                inputEl.placeholder = isClosed ? 'Тикет закрыт. Нажмите «+ Новый»' : 'Написать в этот тикет...';
-            }
-            if (sendBtn && Date.now() >= ticketCooldownUntil) sendBtn.disabled = isClosed;
-
-            const msgs = ticket.messages || [];
-            bodyEl.innerHTML = msgs.map(m => {
-                const isMine = m.sender_role === 'user';
-                const isBot = m.sender_role === 'bot';
-                const cls = isMine ? 'mine' : (isBot ? 'bot' : 'admin');
-                const roleLabel = isMine ? 'Вы' : (isBot ? 'Бот' : 'Админ');
-                return `
-                    <div class="tg-bubble ${cls}">
-                        <div class="tg-meta">${roleLabel} • ID #${m.id || 0}</div>
-                        <div>${escapeHtml(m.message)}</div>
-                    </div>
-                `;
-            }).join('');
-            bodyEl.scrollTop = bodyEl.scrollHeight;
-        }
-
-        async function loadFloatingTicketChat() {
-            if (myCurrentStatus === 'admin') return;
-            const sel = document.getElementById('tfw-ticket-select');
-            if (!windowCurrentUserEmail) {
-                renderUserTicketThread(null);
-                return;
-            }
-            try {
-                await fetch('/api/tickets/my/mark-read', { method: 'POST' }).catch(() => {});
-                const res = await fetch('/api/tickets/my');
-                if (!res.ok) return;
-                const data = await res.json();
-                myTicketsCache = data.tickets || [];
-
-                if (sel) {
-                    const opts = ['<option value="__new__">+ Новый тикет</option>'];
-                    myTicketsCache.forEach(t => {
-                        const stText = t.status === 'closed' ? 'закрыт' : 'открыт';
-                        opts.push(`<option value="${t.id}">#${t.id} (${stText})</option>`);
-                    });
-                    sel.innerHTML = opts.join('');
-                }
-
-                if (ticketDraftNewMode) {
-                    if (sel) sel.value = '__new__';
-                    renderUserTicketThread(null);
-                } else {
-                    const selected = myTicketsCache.find(t => Number(t.id) === Number(currentUserTicketId))
-                        || myTicketsCache.find(t => t.status === 'open')
-                        || myTicketsCache[0]
-                        || null;
-                    currentUserTicketId = selected ? selected.id : null;
-                    if (sel) sel.value = currentUserTicketId ? String(currentUserTicketId) : '__new__';
-                    renderUserTicketThread(selected);
-                }
-                checkUserStatusRealtime();
-            } catch (e) {}
-        }
-
-        async function sendTicketFloatingMessage(e) {
-            e.preventDefault();
-            if (myCurrentStatus === 'admin') return;
-            if (!windowCurrentUserEmail) {
-                alert('Войдите через Google.');
-                return;
-            }
-            if (Date.now() < ticketCooldownUntil) {
-                const sec = Math.ceil((ticketCooldownUntil - Date.now()) / 1000);
-                showTicketSpamHint(`Подождите ${sec} сек. перед следующей отправкой.`);
-                return;
-            }
-
-            const input = document.getElementById('tfw-input');
-            const category = document.getElementById('tfw-category-select')?.value || 'Общий вопрос';
-            const text = (input.value || '').trim();
-            if (!text) return;
-
-            const norm = text.toLowerCase().replace(/\s+/g, ' ');
-            if (lastSentTicketText && lastSentTicketText === norm) {
-                showTicketSpamHint('Нельзя отправлять одинаковое сообщение подряд.');
-                return;
-            }
-
-            const useCreate = ticketDraftNewMode || !currentUserTicketId;
-            const endpoint = useCreate ? '/api/tickets/create' : `/api/tickets/${currentUserTicketId}/reply`;
-
-            const res = await fetch(endpoint, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ message: text, category })
-            });
-
-            if (!res.ok) {
-                const err = await res.json().catch(() => ({ detail: 'Ошибка отправки' }));
-                showTicketSpamHint(err.detail || 'Ошибка отправки');
-                return;
-            }
-
-            const data = await res.json().catch(() => ({}));
-            if (data.ticket_id) {
-                currentUserTicketId = data.ticket_id;
-                ticketDraftNewMode = false;
-            }
-            lastSentTicketText = norm;
-            input.value = '';
-            startTicketCooldown(4);
-            await loadFloatingTicketChat();
-            checkUserStatusRealtime();
-        }
-
-        function sanitizeChatName(name) {
-            const trimmed = (name || '').trim();
-            if (!trimmed || /^Новый (диалог|чат)(\s+\d+)?$/i.test(trimmed)) return 'Новый чат';
-            return trimmed;
-        }
-
-        function buildTitleFromFirstSentence(text, hasFile) {
-            const clean = (text || '').replace(/\s+/g, ' ').trim();
-            if (!clean) return hasFile ? 'Изображение' : 'Новый чат';
-            const match = clean.match(/^[^.!?]+/);
-            let firstSentence = (match ? match[0] : clean).trim();
-            firstSentence = firstSentence.replace(/^[\s"'«».,!?:;—–-]+|[\s"'«».,!?:;—–-]+$/g, '');
-            if (!firstSentence) firstSentence = clean;
-            if (firstSentence.length > 45) firstSentence = firstSentence.slice(0, 42).trim() + '...';
-            return firstSentence;
-        }
-
-        function sortChatsList() {
-            chats.sort((a, b) => {
-                const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
-                if (pinDiff !== 0) return pinDiff;
-                return Number(b.id || 0) - Number(a.id || 0);
-            });
-        }
-
-        function selectModelVersion(ver) {
-            selectedModelVersion = ver === '3.5' ? '3.5' : '2.5';
-            localStorage.setItem('rubinov_gemini_ver_v60', selectedModelVersion);
-            const label = selectedModelVersion === '3.5' ? 'Продвинутая модель' : 'Gemini 2.5';
-            document.getElementById('sidebar-model-label').textContent = label;
-            document.getElementById('active-model-badge').innerHTML = `<span>${label}</span><span style="font-size:10px; opacity:0.75;">▾</span>`;
-            document.getElementById('mopt-25')?.classList.toggle('selected', selectedModelVersion === '2.5');
-            document.getElementById('mopt-35')?.classList.toggle('selected', selectedModelVersion === '3.5');
-            const c25 = document.getElementById('mopt-check-25');
-            const c35 = document.getElementById('mopt-check-35');
-            if (c25) c25.style.display = selectedModelVersion === '2.5' ? 'inline' : 'none';
-            if (c35) c35.style.display = selectedModelVersion === '3.5' ? 'inline' : 'none';
-        }
-
-        function updateLimitLabel() {
-            const limitEl = document.getElementById('sidebar-limit-info');
-            if (!limitEl) return;
-            if (myCurrentStatus === 'banned') {
-                limitEl.textContent = '⛔ Заблокирован';
-                limitEl.style.color = '#ffffff';
-            } else if (myCurrentStatus === 'vip' || myCurrentStatus === 'admin') {
-                limitEl.textContent = '♾ Безлимит';
-                limitEl.style.color = '#ffffff';
-            } else {
-                const bonusStr = statusDataCache.bonus_requests > 0 ? ` (+${statusDataCache.bonus_requests})` : '';
-                limitEl.textContent = `Запросы: ${statusDataCache.requests_used}/${statusDataCache.daily_limit}${bonusStr}`;
-                limitEl.style.color = '#9aa0a6';
-            }
-        }
-
-        function applyTextColors(rawText) {
-            if (!rawText) return '';
-            return rawText
+        function applyTextColors(text) {
+            return String(text || '')
                 .replace(/\[green:([\s\S]*?)\]/gi, '<span class="txt-green">$1</span>')
                 .replace(/\[blue:([\s\S]*?)\]/gi, '<span class="txt-blue">$1</span>')
                 .replace(/\[purple:([\s\S]*?)\]/gi, '<span class="txt-purple">$1</span>')
                 .replace(/\[gold:([\s\S]*?)\]/gi, '<span class="txt-gold">$1</span>');
         }
 
-        function stripColorTagsForStream(rawText) {
-            if (!rawText) return '';
-            return rawText.replace(/\[(green|blue|purple|gold):([\s\S]*?)\]/gi, '$2');
+        function sanitizeRenderedHtml(rawHtml) {
+            if (!window.DOMPurify) return null;
+
+            return window.DOMPurify.sanitize(rawHtml, {
+                USE_PROFILES: { html: true },
+                FORBID_TAGS: [
+                    'script', 'style', 'iframe', 'object', 'embed', 'form',
+                    'meta', 'link', 'svg', 'math', 'base'
+                ],
+                FORBID_ATTR: ['style', 'srcset', 'formaction'],
+                ALLOW_DATA_ATTR: false
+            });
         }
 
-        function sanitizeRenderedHtml(container) {
-            container.querySelectorAll('script, iframe, object, embed, form, meta, link').forEach(el => el.remove());
-            container.querySelectorAll('*').forEach(el => {
-                [...el.attributes].forEach(attr => {
-                    const name = attr.name.toLowerCase();
-                    const val = (attr.value || '').trim().toLowerCase();
-                    if (name.startsWith('on')) {
-                        el.removeAttribute(attr.name);
+        function renderMarkdownInto(bubble, text) {
+            const source = applyTextColors(text || '');
+
+            if (!window.marked || !window.DOMPurify) {
+                bubble.textContent = text || '';
+                return;
+            }
+
+            const rawHtml = window.marked.parse(source);
+            const safeHtml = sanitizeRenderedHtml(rawHtml);
+            if (safeHtml === null) {
+                bubble.textContent = text || '';
+                return;
+            }
+
+            bubble.innerHTML = safeHtml;
+            bubble.querySelectorAll('a').forEach(link => {
+                link.setAttribute('target', '_blank');
+                link.setAttribute('rel', 'noopener noreferrer nofollow');
+            });
+
+            enhanceTables(bubble);
+            enhanceCodeBlocks(bubble);
+        }
+
+        function buildGroundingPanel(meta) {
+            if (!meta || (meta.search_used === undefined && !meta.model_label && (!meta.sources || meta.sources.length === 0))) {
+                return null;
+            }
+            const panel = document.createElement('div');
+            panel.className = 'grounding-panel';
+
+            const badgeRow = document.createElement('div');
+            badgeRow.className = 'grounding-badge-row';
+
+            const pill = document.createElement('span');
+            if (meta.search_used) {
+                pill.className = 'grounding-pill';
+                pill.textContent = '🌐 Веб-поиск';
+            } else {
+                pill.className = 'grounding-pill knowledge-only';
+                pill.textContent = '🧠 База знаний модели';
+            }
+            badgeRow.appendChild(pill);
+
+            if (meta.model_label) {
+                const mSpan = document.createElement('span');
+                mSpan.textContent = `Модель: ${meta.model_label}`;
+                badgeRow.appendChild(mSpan);
+            }
+            panel.appendChild(badgeRow);
+
+            const sources = Array.isArray(meta.sources) ? meta.sources.filter(s => s && ALLOWED_SOURCE_URL_RE.test(s.url || '')) : [];
+            if (sources.length > 0) {
+                const list = document.createElement('div');
+                list.className = 'grounding-sources-list';
+                sources.forEach((src, idx) => {
+                    const a = document.createElement('a');
+                    a.className = 'grounding-source-link';
+                    a.href = src.url;
+                    a.target = '_blank';
+                    a.rel = 'noopener noreferrer nofollow';
+                    a.title = `${src.title || src.url} — ${src.url}`;
+
+                    const numSpan = document.createElement('span');
+                    numSpan.style.fontWeight = '700';
+                    numSpan.textContent = `[${idx + 1}]`;
+
+                    const titleSpan = document.createElement('span');
+                    titleSpan.className = 'grounding-source-title';
+                    titleSpan.textContent = src.title || src.url;
+
+                    a.appendChild(numSpan);
+                    a.appendChild(titleSpan);
+
+                    if (src.date) {
+                        const dateSpan = document.createElement('span');
+                        dateSpan.className = 'grounding-source-date';
+                        dateSpan.textContent = `· ${String(src.date).slice(0, 10)}`;
+                        a.appendChild(dateSpan);
                     }
-                    if ((name === 'href' || name === 'src') && val.startsWith('javascript:')) {
-                        el.removeAttribute(attr.name);
-                    }
+
+                    list.appendChild(a);
                 });
-                if (el.tagName === 'A') {
-                    el.setAttribute('target', '_blank');
-                    el.setAttribute('rel', 'noopener noreferrer');
-                }
-            });
-        }
+                panel.appendChild(list);
+            }
 
-        function extractTableMatrix(tableEl) {
-            const rows = [];
-            tableEl.querySelectorAll('tr').forEach(tr => {
-                const cells = [...tr.querySelectorAll('th, td')].map(cell =>
-                    (cell.innerText || '').replace(/\r?\n/g, ' ').trim()
-                );
-                if (cells.length) rows.push(cells);
-            });
-            return rows;
-        }
-
-        function copyTableMatrix(tableEl) {
-            const rows = extractTableMatrix(tableEl);
-            if (!rows.length) return;
-            const tsv = rows.map(r => r.join('\t')).join('\n');
-            navigator.clipboard.writeText(tsv).then(() => {
-                showToast('Таблица скопирована');
-            }).catch(() => {});
-        }
-
-        function exportTableToCsv(tableEl, index = 1) {
-            const rows = extractTableMatrix(tableEl);
-            if (!rows.length) return;
-            const csv = rows.map(r => r.map(cell => {
-                const escaped = String(cell).replace(/"/g, '""');
-                return /[",\n\r;]/.test(escaped) ? `"${escaped}"` : escaped;
-            }).join(',')).join('\r\n');
-            const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `rubinov_table_${index}.csv`;
-            a.click();
-            URL.revokeObjectURL(url);
-            showToast('Таблица скачана в CSV');
+            return panel;
         }
 
         function enhanceTables(container) {
-            let tblIndex = 0;
-            container.querySelectorAll('table').forEach(tbl => {
+            container.querySelectorAll('table').forEach((tbl, idx) => {
                 if (tbl.closest('.table-block')) return;
-                tblIndex += 1;
-                const currentIdx = tblIndex;
-
                 const block = document.createElement('div');
                 block.className = 'table-block';
 
                 const toolbar = document.createElement('div');
                 toolbar.className = 'table-toolbar';
 
-                const label = document.createElement('span');
-                label.className = 'table-toolbar-label';
-                label.textContent = `Таблица #${currentIdx}`;
+                const lbl = document.createElement('span');
+                lbl.className = 'table-toolbar-label';
+                lbl.textContent = `Таблица ${idx + 1}`;
 
                 const actions = document.createElement('div');
                 actions.className = 'table-toolbar-actions';
@@ -2924,22 +3000,21 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 copyBtn.type = 'button';
                 copyBtn.className = 'table-mini-btn';
                 copyBtn.textContent = 'Копировать';
-                copyBtn.onclick = () => copyTableMatrix(tbl);
+                copyBtn.onclick = () => copyTableToClipboard(tbl, copyBtn);
 
                 const csvBtn = document.createElement('button');
                 csvBtn.type = 'button';
                 csvBtn.className = 'table-mini-btn';
                 csvBtn.textContent = 'CSV';
-                csvBtn.onclick = () => exportTableToCsv(tbl, currentIdx);
+                csvBtn.onclick = () => exportTableToCsv(tbl, idx + 1);
 
                 actions.appendChild(copyBtn);
                 actions.appendChild(csvBtn);
-                toolbar.appendChild(label);
+                toolbar.appendChild(lbl);
                 toolbar.appendChild(actions);
 
                 const wrap = document.createElement('div');
                 wrap.className = 'table-wrap';
-
                 tbl.parentNode.insertBefore(block, tbl);
                 wrap.appendChild(tbl);
                 block.appendChild(toolbar);
@@ -2947,930 +3022,1315 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             });
         }
 
-        function exportBotAnswerToDoc(bubbleEl) {
-            if (!bubbleEl) return;
-            const clone = bubbleEl.cloneNode(true);
-            clone.querySelectorAll('.copy-code-btn, .table-toolbar').forEach(el => el.remove());
-            const htmlDoc = `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:Arial,sans-serif;line-height:1.5;color:#111;}table{border-collapse:collapse;width:100%;margin:12px 0;}th,td{border:1px solid #888;padding:6px 10px;text-align:left;}pre{background:#f4f4f4;padding:10px;border-radius:6px;}</style></head><body>${clone.innerHTML}</body></html>`;
-            const blob = new Blob([htmlDoc], { type: 'application/msword;charset=utf-8' });
+        function copyTableToClipboard(tableEl, btn) {
+            const rows = Array.from(tableEl.querySelectorAll('tr')).map(tr =>
+                Array.from(tr.querySelectorAll('th, td')).map(cell => (cell.textContent || '').trim()).join('\t')
+            );
+            navigator.clipboard.writeText(rows.join('\n')).then(() => {
+                const prev = btn.textContent;
+                btn.textContent = 'Скопировано';
+                setTimeout(() => { btn.textContent = prev; }, 1400);
+            });
+        }
+
+        function exportTableToCsv(tableEl, num) {
+            const rows = Array.from(tableEl.querySelectorAll('tr')).map(tr =>
+                Array.from(tr.querySelectorAll('th, td')).map(cell => {
+                    const txt = (cell.textContent || '').replace(/"/g, '""').trim();
+                    return `"${txt}"`;
+                }).join(',')
+            );
+            const blob = new Blob(['\uFEFF' + rows.join('\n')], { type: 'text/csv;charset=utf-8;' });
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            a.download = `rubinov_answer_${Date.now()}.doc`;
+            a.download = `rubinov_table_${num}.csv`;
             a.click();
             URL.revokeObjectURL(url);
-            showToast('Ответ сохранён в документ (.doc)');
-        }
-
-        function exportBotAnswerToPdf(bubbleEl) {
-            if (!bubbleEl) return;
-            const clone = bubbleEl.cloneNode(true);
-            clone.querySelectorAll('.copy-code-btn, .table-toolbar').forEach(el => el.remove());
-            const printWin = window.open('', '_blank', 'width=800,height=900');
-            if (!printWin) {
-                showToast('Разрешите всплывающие окна для PDF');
-                return;
-            }
-            printWin.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>Rubinov AI — Ответ</title><style>body{font-family:'Plus Jakarta Sans',Arial,sans-serif;line-height:1.6;color:#111;padding:28px;max-width:780px;margin:0 auto;}h1,h2,h3{margin-top:18px;}table{border-collapse:collapse;width:100%;margin:14px 0;}th,td{border:1px solid #bbb;padding:8px 10px;text-align:left;}pre{background:#f3f4f6;padding:12px;border-radius:8px;overflow:auto;}blockquote{border-left:3px solid #666;padding-left:12px;color:#444;margin:12px 0;}</style></head><body>${clone.innerHTML}<script>window.onload=function(){window.print();};<\/script></body></html>`);
-            printWin.document.close();
-        }
-
-        async function syncChatsFromServer(forceRender = false) {
-            if (isGenerating || streamInterval) return;
-            const promptEl = document.getElementById('prompt-input');
-            if (promptEl && document.activeElement === promptEl && promptEl.value.trim().length > 0) return;
-            try {
-                const res = await fetch('/api/chats');
-                if (!res.ok) return;
-                const data = await res.json();
-                if (data.authenticated && Array.isArray(data.chats) && data.chats.length > 0) {
-                    const serverNormalized = data.chats.map(c => ({
-                        ...c,
-                        name: sanitizeChatName(c.name),
-                        pinned: Boolean(c.pinned),
-                        unread: Boolean(c.unread)
-                    }));
-                    const prevSnapshot = JSON.stringify(chats.map(c => ({ id: c.id, name: c.name, pinned: c.pinned, unread: c.unread, len: (c.messages || []).length })));
-                    const nextSnapshot = JSON.stringify(serverNormalized.map(c => ({ id: c.id, name: c.name, pinned: c.pinned, unread: c.unread, len: (c.messages || []).length })));
-
-                    if (forceRender || prevSnapshot !== nextSnapshot) {
-                        const localById = new Map(chats.map(c => [c.id, c]));
-                        chats = serverNormalized.map(sc => {
-                            const localChat = localById.get(sc.id);
-                            if (localChat && Array.isArray(localChat.messages) && localChat.messages.length > (sc.messages || []).length) {
-                                return { ...sc, messages: localChat.messages };
-                            }
-                            return sc;
-                        });
-                        sortChatsList();
-                        if (!currentChatId || !chats.find(c => c.id === currentChatId)) currentChatId = chats[0].id;
-                        localStorage.setItem('rubinov_chats_v60', JSON.stringify(chats));
-                        localStorage.setItem('rubinov_active_chat_v60', currentChatId);
-                        renderChats();
-                    }
-                }
-            } catch (e) {}
-        }
-
-        async function checkUserStatusRealtime() {
-            try {
-                const res = await fetch('/api/status-check');
-                if (res.ok) {
-                    const data = await res.json();
-                    windowCurrentUserEmail = (data.email || '').toLowerCase();
-                    statusDataCache = {
-                        requests_used: data.requests_used || 0,
-                        daily_limit: data.daily_limit || 50,
-                        bonus_requests: data.bonus_requests || 0,
-                        unread_for_user: data.unread_for_user || 0,
-                        unread_for_admin: data.unread_for_admin || 0
-                    };
-                    if (myCurrentStatus !== 'guest' && myCurrentStatus !== data.status) location.reload();
-                    myCurrentStatus = data.status;
-                    updateLimitLabel();
-                    applyTicketIndicators(statusDataCache.unread_for_user, statusDataCache.unread_for_admin);
-                }
-            } catch (e) {}
-        }
-
-        setInterval(checkUserStatusRealtime, 5000);
-        setInterval(() => {
-            if (document.body.classList.contains('ticket-window-open') && myCurrentStatus !== 'admin') loadFloatingTicketChat();
-        }, 4500);
-        setInterval(() => syncChatsFromServer(false), 5000);
-        checkUserStatusRealtime();
-        syncChatsFromServer(true);
-
-        chats = chats.map(c => ({ ...c, name: sanitizeChatName(c.name), pinned: Boolean(c.pinned), unread: Boolean(c.unread) }));
-        if (chats.length === 0) {
-            const initialChat = { id: Date.now().toString(), name: 'Новый чат', pinned: false, unread: false, messages: [] };
-            chats.push(initialChat);
-            currentChatId = initialChat.id;
-            saveState();
-        } else if (!currentChatId || !chats.find(c => c.id === currentChatId)) {
-            sortChatsList();
-            currentChatId = chats[0].id;
-        }
-
-        function saveState() {
-            sortChatsList();
-            localStorage.setItem('rubinov_chats_v60', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v60', currentChatId);
-            renderChats();
-        }
-
-        function togglePinChat(id) {
-            const target = chats.find(c => c.id === id);
-            if (!target) return;
-            target.pinned = !target.pinned;
-            saveState();
-            showToast(target.pinned ? 'Чат закреплён' : 'Чат откреплён');
-            fetch(`/api/chats/${id}/pin`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ pinned: target.pinned })
-            }).catch(() => {});
-        }
-
-        function stopActiveAnimations() {
-            if (streamInterval) { clearInterval(streamInterval); streamInterval = null; }
-            if (loaderTimerInterval) { clearInterval(loaderTimerInterval); loaderTimerInterval = null; }
-        }
-
-        function toggleSidebar() {
-            closeChatActionPopover();
-            if (window.innerWidth <= 1024) {
-                document.getElementById('sidebar').classList.toggle('mobile-open');
-                document.getElementById('sidebar-overlay').classList.toggle('active');
-            } else {
-                document.body.classList.toggle('sidebar-collapsed');
-            }
-        }
-
-        function toggleAdminModal(show) {
-            const modal = document.getElementById('admin-modal');
-            if (!modal) return;
-            if (show) {
-                modal.classList.add('active');
-                refreshAdminData();
-            } else {
-                modal.classList.remove('active');
-            }
-        }
-
-        function refreshAdminData() {
-            loadAdminUsers();
-            loadAdminTickets(true);
-            loadAdminLogs();
-        }
-
-        function handleAdminSearchInput() {
-            adminSearchQuery = (document.getElementById('admin-search-input')?.value || '').trim().toLowerCase();
-            renderUsersTable();
-            renderAdminTicketsList();
-        }
-
-        function updateAdminStats() {
-            const elTotal = document.getElementById('adm-stat-total');
-            if (!elTotal) return;
-            elTotal.textContent = String(allUsersCache.length);
-            document.getElementById('adm-stat-vip').textContent = String(allUsersCache.filter(u => u.status === 'vip' || u.status === 'admin').length);
-            document.getElementById('adm-stat-banned').textContent = String(allUsersCache.filter(u => u.status === 'banned').length);
-            document.getElementById('adm-stat-tickets').textContent = String(adminTicketsCache.filter(t => t.status === 'open').length);
-        }
-
-        function switchAdminTab(tab) {
-            document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-            document.getElementById('admin-tab-users').style.display = tab === 'users' ? 'flex' : 'none';
-            document.getElementById('admin-tab-tickets').style.display = tab === 'tickets' ? 'flex' : 'none';
-            document.getElementById('admin-tab-logs').style.display = tab === 'logs' ? 'flex' : 'none';
-
-            if (tab === 'users') {
-                document.getElementById('tab-users-btn').classList.add('active');
-                loadAdminUsers();
-            } else if (tab === 'tickets') {
-                document.getElementById('tab-tickets-btn').classList.add('active');
-                loadAdminTickets(false);
-            } else {
-                document.getElementById('tab-logs-btn').classList.add('active');
-                loadAdminLogs();
-            }
-        }
-
-        async function loadAdminLogs() {
-            const container = document.getElementById('admin-logs-list');
-            if (!container) return;
-            try {
-                const res = await fetch('/api/admin/logs');
-                if (!res.ok) return;
-                const data = await res.json();
-                const logs = data.logs || [];
-                if (!logs.length) {
-                    container.innerHTML = '<div style="color:var(--text-muted); text-align:center; padding:24px;">Журнал действий пока пуст.</div>';
-                    return;
-                }
-                container.innerHTML = logs.map(l => `
-                    <div class="ticket-card" style="cursor:default;">
-                        <div class="ticket-header">
-                            <span><b>${escapeHtml(l.admin_email)}</b> → ${escapeHtml(l.action)}</span>
-                            <span>${escapeHtml((l.created_at || '').slice(0, 16))}</span>
-                        </div>
-                        ${l.target ? `<div style="font-size:11.5px; color:var(--text-muted);">Цель: ${escapeHtml(l.target)}</div>` : ''}
-                    </div>
-                `).join('');
-            } catch (e) {}
-        }
-
-        function setAdminQueueSort(mode) {
-            adminQueueSort = mode;
-            document.getElementById('admin-sort-queue-btn').classList.toggle('active', mode === 'queue');
-            document.getElementById('admin-sort-latest-btn').classList.toggle('active', mode === 'latest');
-            loadAdminTickets(false);
-        }
-
-        function setAdminTicketStatusFilter(st) {
-            adminTicketStatusFilter = st;
-            ['all', 'open', 'closed'].forEach(k => document.getElementById(`tfilter-${k}`)?.classList.toggle('active', k === st));
-            renderAdminTicketsList();
-        }
-
-        async function loadAdminUsers() {
-            const tbody = document.getElementById('admin-users-list');
-            if (!tbody) return;
-            try {
-                const res = await fetch('/api/admin/users');
-                const data = await res.json();
-                allUsersCache = data.users || [];
-                updateAdminStats();
-                renderUsersTable();
-            } catch (e) {}
-        }
-
-        function filterAdminUsers(filter, btn) {
-            currentFilter = filter;
-            btn.parentElement.querySelectorAll('.filter-btn').forEach(b => b.classList.remove('active'));
-            btn.classList.add('active');
-            renderUsersTable();
-        }
-
-        function renderUsersTable() {
-            const tbody = document.getElementById('admin-users-list');
-            if (!tbody) return;
-            tbody.innerHTML = '';
-            const filtered = allUsersCache.filter(u => {
-                const statusMatch = currentFilter === 'all' ? true : u.status === currentFilter;
-                const queryMatch = !adminSearchQuery
-                    ? true
-                    : (u.email || '').toLowerCase().includes(adminSearchQuery) || (u.status || '').toLowerCase().includes(adminSearchQuery);
-                return statusMatch && queryMatch;
-            });
-
-            const shownEl = document.getElementById('adm-users-shown-count');
-            if (shownEl) shownEl.textContent = String(filtered.length);
-
-            filtered.forEach(u => {
-                const tr = document.createElement('tr');
-                const isSuper = (u.email.toLowerCase() === SUPER_ADMIN_EMAIL);
-                let actionHtml = isSuper
-                    ? '<span style="color:#ffffff; font-weight:700; font-size:11.5px;">Главный администратор</span>'
-                    : `
-                    <div style="display:flex; gap:6px; align-items:center; flex-wrap:wrap;">
-                        <select onchange="updateUserStatus('${u.email}', this.value)">
-                            <option value="free" ${u.status === 'free' ? 'selected' : ''}>Free</option>
-                            <option value="vip" ${u.status === 'vip' ? 'selected' : ''}>VIP</option>
-                            <option value="admin" ${u.status === 'admin' ? 'selected' : ''}>Admin</option>
-                            <option value="banned" ${u.status === 'banned' ? 'selected' : ''}>Ban</option>
-                        </select>
-                        <button type="button" class="filter-btn" onclick="grantBonus('${u.email}', 100)">+100</button>
-                    </div>
-                `;
-                tr.innerHTML = `
-                    <td style="word-break:break-all; font-weight:600;">${escapeHtml(u.email)}</td>
-                    <td><span class="status-badge badge-${u.status}">${u.status}</span></td>
-                    <td><b>${u.requests_count}</b> запр. • бонус: <b>+${u.bonus_requests}</b></td>
-                    <td>${actionHtml}</td>
-                `;
-                tbody.appendChild(tr);
-            });
-        }
-
-        async function updateUserStatus(email, status) {
-            await fetch('/api/admin/update-status', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email, status })
-            });
-            showToast(`Статус ${email}: ${status}`);
-            loadAdminUsers();
-        }
-
-        async function grantBonus(email, amount = 100) {
-            await fetch('/api/admin/update-status', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ email, add_bonus: amount })
-            });
-            showToast(`Начислено +${amount} запросов`);
-            loadAdminUsers();
-        }
-
-        async function loadAdminTickets(silentStatsOnly = false) {
-            const res = await fetch(`/api/admin/tickets?sort=${encodeURIComponent(adminQueueSort)}`);
-            const data = await res.json();
-            adminTicketsCache = data.tickets || [];
-            updateAdminStats();
-            if (!silentStatsOnly) renderAdminTicketsList();
-        }
-
-        function renderAdminTicketsList() {
-            const container = document.getElementById('admin-tickets-list');
-            if (!container) return;
-            const list = adminTicketsCache.filter(t => {
-                const stMatch = adminTicketStatusFilter === 'all' ? true : t.status === adminTicketStatusFilter;
-                const qMatch = !adminSearchQuery
-                    ? true
-                    : String(t.id).includes(adminSearchQuery) ||
-                      (t.user_email || '').toLowerCase().includes(adminSearchQuery) ||
-                      (t.message || '').toLowerCase().includes(adminSearchQuery);
-                return stMatch && qMatch;
-            });
-
-            container.innerHTML = '';
-            list.forEach((t, idx) => {
-                const card = document.createElement('div');
-                card.className = `ticket-card ${(t.unread_count || 0) > 0 ? 'has-unread' : ''}`;
-                card.onclick = () => openTicketDetail(t.id);
-                card.innerHTML = `
-                    <div class="ticket-header">
-                        <span><b>Тикет #${t.id}</b> [${escapeHtml(t.category || 'Общий')}] • <b>${escapeHtml(t.user_email)}</b></span>
-                        <div style="display:flex; align-items:center; gap:6px;">
-                            ${(t.unread_count || 0) > 0 ? `<span class="red-alert-badge visible">${t.unread_count}</span>` : ''}
-                            <span class="status-badge badge-${t.status}">${t.status}</span>
-                        </div>
-                    </div>
-                    <div class="ticket-msg">${escapeHtml(t.message)}</div>
-                `;
-                container.appendChild(card);
-            });
-        }
-
-        async function openTicketDetail(ticketId) {
-            activeTicketId = ticketId;
-            const modal = document.getElementById('ticket-detail-modal');
-            const bodyEl = document.getElementById('ticket-detail-body');
-            modal.classList.add('active');
-
-            const res = await fetch(`/api/tickets/${ticketId}`);
-            if (!res.ok) return;
-            const data = await res.json();
-            activeTicketStatus = data.ticket.status || 'open';
-            document.getElementById('ticket-detail-title').textContent = `Тикет #${data.ticket.id} (${data.ticket.category || 'Общий'})`;
-            document.getElementById('ticket-detail-sub').textContent = `Отправитель: ${data.ticket.user_email}`;
-
-            const badge = document.getElementById('ticket-detail-status-badge');
-            badge.textContent = activeTicketStatus;
-            badge.className = `status-badge badge-${activeTicketStatus}`;
-            document.getElementById('ticket-toggle-status-btn').textContent = activeTicketStatus === 'open' ? 'Закрыть заявку' : 'Открыть повторно';
-
-            bodyEl.innerHTML = '';
-            const thread = document.createElement('div');
-            thread.className = 'ticket-thread';
-            (data.messages || []).forEach(m => {
-                const b = document.createElement('div');
-                b.className = `ticket-bubble ${m.sender_role === 'admin' ? 'admin-msg' : ''}`;
-                b.innerHTML = `
-                    <div class="ticket-bubble-meta">
-                        <span><b>${escapeHtml(m.sender)}</b></span>
-                        <span>${escapeHtml((m.created_at || '').slice(0, 16))}</span>
-                    </div>
-                    <div>${escapeHtml(m.message)}</div>
-                `;
-                thread.appendChild(b);
-            });
-            bodyEl.appendChild(thread);
-            bodyEl.scrollTop = bodyEl.scrollHeight;
-            checkUserStatusRealtime();
-            loadAdminTickets(false);
-        }
-
-        function closeTicketDetail() {
-            activeTicketId = null;
-            document.getElementById('ticket-detail-modal')?.classList.remove('active');
-        }
-
-        async function sendTicketReply(e) {
-            e.preventDefault();
-            if (!activeTicketId) return;
-            const input = document.getElementById('ticket-reply-input');
-            const message = input.value.trim();
-            if (!message) return;
-            const res = await fetch(`/api/tickets/${activeTicketId}/reply`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ message })
-            });
-            if (res.ok) {
-                input.value = '';
-                showToast('Ответ отправлен');
-                openTicketDetail(activeTicketId);
-            }
-        }
-
-        async function toggleTicketStatus() {
-            if (!activeTicketId) return;
-            const nextStatus = activeTicketStatus === 'open' ? 'closed' : 'open';
-            const res = await fetch(`/api/tickets/${activeTicketId}/reply`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ status: nextStatus })
-            });
-            if (res.ok) {
-                showToast(nextStatus === 'closed' ? 'Заявка закрыта' : 'Заявка открыта повторно');
-                openTicketDetail(activeTicketId);
-            }
-        }
-
-        function checkFilePermissionAndOpen() {
-            if (myCurrentStatus === 'banned') {
-                alert('Доступ заблокирован.');
-                return;
-            }
-            if (myCurrentStatus === 'free' || myCurrentStatus === 'guest') {
-                showToast('Загрузка фото доступна для VIP-аккаунтов');
-                return;
-            }
-            document.getElementById('file-input').click();
-        }
-
-        function renderChats() {
-            sortChatsList();
-            const list = document.getElementById('chats-list');
-            const searchQ = (document.getElementById('sidebar-chat-search')?.value || '').trim().toLowerCase();
-            list.innerHTML = '';
-            document.getElementById('chat-count').textContent = chats.length;
-
-            const filteredChats = chats.filter(c => {
-                if (!searchQ) return true;
-                const titleMatch = sanitizeChatName(c.name).toLowerCase().includes(searchQ);
-                const msgMatch = (c.messages || []).some(m => (m.text || '').toLowerCase().includes(searchQ));
-                return titleMatch || msgMatch;
-            });
-
-            filteredChats.forEach(chat => {
-                const displayName = sanitizeChatName(chat.name);
-                chat.name = displayName;
-                const item = document.createElement('div');
-                item.className = `chat-item ${chat.id === currentChatId ? 'active' : ''} ${chat.pinned ? 'pinned' : ''}`;
-                item.onclick = () => switchChat(chat.id);
-                item.innerHTML = `
-                    ${chat.unread ? '<span class="unread-dot"></span>' : ''}
-                    <span class="chat-item-title">${chat.pinned ? '📌 ' : ''}${escapeHtml(displayName)}</span>
-                    <button type="button" class="chat-icon-btn" onclick="event.stopPropagation(); openChatActionPopover('${chat.id}', this)">⋮</button>
-                `;
-                list.appendChild(item);
-            });
-
-            const active = chats.find(c => c.id === currentChatId);
-            if (active) {
-                const titleText = sanitizeChatName(active.name);
-                document.getElementById('current-chat-title').textContent = (active.pinned ? '📌 ' : '') + titleText;
-                renderMessages(active.messages);
-            }
-        }
-
-        function switchChat(id) {
-            closeChatActionPopover();
-            if (activeController) activeController.abort();
-            stopActiveAnimations();
-            currentChatId = id;
-            const target = chats.find(c => c.id === id);
-            if (target && target.unread) {
-                target.unread = false;
-                fetch(`/api/chats/${id}/meta`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ unread: false })
-                }).catch(() => {});
-            }
-            setGeneratingState(false);
-            saveState();
-            if (window.innerWidth <= 1024) toggleSidebar();
-        }
-
-        async function createNewChat() {
-            closeChatActionPopover();
-            if (activeController) activeController.abort();
-            stopActiveAnimations();
-            const newId = Date.now().toString();
-            const newChat = { id: newId, name: 'Новый чат', pinned: false, unread: false, messages: [] };
-            chats.unshift(newChat);
-            currentChatId = newId;
-            setGeneratingState(false);
-            saveState();
-            if (window.innerWidth <= 1024) toggleSidebar();
-
-            fetch('/api/chats/create', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: newId, name: 'Новый чат', pinned: false })
-            }).catch(() => {});
-        }
-
-        function deleteChat(id) {
-            chats = chats.filter(c => c.id !== id);
-            if (currentChatId === id) currentChatId = chats[0].id;
-            saveState();
-            fetch(`/api/chats/${id}`, { method: 'DELETE' }).catch(() => {});
-        }
-
-        function triggerImageGenerationPrompt() {
-            const input = document.getElementById('prompt-input');
-            input.value = "Нарисуй: ";
-            input.focus();
-        }
-
-        function copyBotMessage(text) {
-            navigator.clipboard.writeText(stripColorTagsForStream(text || '')).then(() => {
-                showToast('Ответ скопирован');
-            }).catch(() => {});
-        }
-
-        function continueDiscussion() {
-            if (isGenerating) return;
-            document.getElementById('prompt-input').value = 'Продолжи подробнее';
-            handleActionButton();
-        }
-
-        function regenerateLastPrompt() {
-            if (isGenerating) return;
-            const activeChat = chats.find(c => c.id === currentChatId);
-            if (!activeChat || !activeChat.messages.length) return;
-            let lastUserMsg = '';
-            for (let i = activeChat.messages.length - 1; i >= 0; i--) {
-                if (activeChat.messages[i].role === 'user') {
-                    lastUserMsg = activeChat.messages[i].text || '';
-                    break;
-                }
-            }
-            if (!lastUserMsg) return;
-            document.getElementById('prompt-input').value = lastUserMsg;
-            handleActionButton();
         }
 
         function enhanceCodeBlocks(container) {
             container.querySelectorAll('pre').forEach(pre => {
                 if (pre.querySelector('.copy-code-btn')) return;
                 const btn = document.createElement('button');
+                btn.type = 'button';
                 btn.className = 'copy-code-btn';
                 btn.textContent = 'Копировать';
                 btn.onclick = () => {
-                    const codeText = pre.querySelector('code') ? pre.querySelector('code').innerText : pre.innerText;
-                    navigator.clipboard.writeText(codeText);
-                    btn.textContent = 'Скопировано ✓';
-                    setTimeout(() => btn.textContent = 'Копировать', 1500);
+                    const codeEl = pre.querySelector('code');
+                    navigator.clipboard.writeText((codeEl ? codeEl.textContent : pre.textContent) || '').then(() => {
+                        btn.textContent = 'Скопировано';
+                        setTimeout(() => { btn.textContent = 'Копировать'; }, 1400);
+                    });
                 };
                 pre.appendChild(btn);
             });
         }
 
-        function renderMarkdownInto(bubble, text) {
-            const rawHtml = window.marked ? window.marked.parse(applyTextColors(text || '')) : escapeHtml(text || '');
-            bubble.innerHTML = rawHtml;
-            sanitizeRenderedHtml(bubble);
-            enhanceTables(bubble);
-            enhanceCodeBlocks(bubble);
+        function selectModelVersion(ver) {
+            selectedModelVersion = ver === 'pro' ? 'pro' : 'fast';
+            localStorage.setItem(STORAGE_MODEL_KEY, selectedModelVersion);
+            const label = selectedModelVersion === 'pro' ? 'Gemini 3.8 Flash' : 'Gemini 3.5 Flash-Lite';
+            const badge = document.getElementById('active-model-badge');
+            if (badge) badge.innerHTML = `<span>${escapeHtml(label)}</span><span style="font-size:10px; opacity:0.75;">▾</span>`;
+            const sideLbl = document.getElementById('sidebar-model-label');
+            if (sideLbl) sideLbl.textContent = label;
+            const cFast = document.getElementById('mopt-check-fast');
+            const cPro = document.getElementById('mopt-check-pro');
+            const oFast = document.getElementById('mopt-fast');
+            const oPro = document.getElementById('mopt-pro');
+            if (cFast) cFast.style.display = selectedModelVersion === 'fast' ? 'inline' : 'none';
+            if (cPro) cPro.style.display = selectedModelVersion === 'pro' ? 'inline' : 'none';
+            if (oFast) oFast.classList.toggle('selected', selectedModelVersion === 'fast');
+            if (oPro) oPro.classList.toggle('selected', selectedModelVersion === 'pro');
         }
 
-        function renderMessages(messages) {
-            const chatContainer = document.getElementById('chat-container');
-            chatContainer.innerHTML = '';
+        function openModelPopover(anchorEl) {
+            closeChatPopover();
+            const pop = document.getElementById('model-menu-popover');
+            if (!pop || !anchorEl) return;
+            const rect = anchorEl.getBoundingClientRect();
+            pop.style.top = `${rect.bottom + 8}px`;
+            pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 292, rect.right - 280))}px`;
+            pop.classList.add('open');
+        }
 
-            if (messages.length === 0) {
-                const welcome = document.createElement('div');
-                welcome.className = 'welcome-dashboard';
-                welcome.innerHTML = `
-                    <div class="hero-greeting">
-                        <h1>Чем займёмся сегодня?</h1>
-                        <p>Ваш персональный AI-помощник: код, обучение, работа с документами и генерация картинок.</p>
-                    </div>
-                    <div class="quick-prompts-grid">
-                        <button type="button" class="quick-prompt-card" onclick="startModeFromCard('code', 'Опишите задачу по коду или вставьте ошибку...')">
-                            <strong>💻 Программирование</strong>
-                            <span>Помощь с кодом, отладка и архитектура</span>
-                        </button>
-                        <button type="button" class="quick-prompt-card" onclick="triggerImageGenerationPrompt()">
-                            <strong>🎨 Изображения</strong>
-                            <span>Создание картинок по описанию</span>
-                        </button>
-                        <button type="button" class="quick-prompt-card" onclick="startModeFromCard('study', 'Какую тему разобрать простыми словами?')">
-                            <strong>📚 Обучение</strong>
-                            <span>Объяснения сложного и разбор задач</span>
-                        </button>
-                        <button type="button" class="quick-prompt-card" onclick="startModeFromCard('docs', 'Вставьте текст для анализа или оформления...')">
-                            <strong>📄 Документы</strong>
-                            <span>Анализ текста, тезисы и редактура</span>
-                        </button>
-                    </div>
-                `;
-                chatContainer.appendChild(welcome);
-                return;
+        function closeModelPopover() {
+            const pop = document.getElementById('model-menu-popover');
+            if (pop) pop.classList.remove('open');
+        }
+
+        function toggleSidebar() {
+            const sb = document.getElementById('sidebar');
+            const ov = document.getElementById('sidebar-overlay');
+            if (window.innerWidth <= 1024) {
+                sb.classList.toggle('mobile-open');
+                ov.classList.toggle('active');
+            } else {
+                document.body.classList.toggle('sidebar-collapsed');
             }
+        }
 
-            const lastBotIdx = (() => {
-                for (let i = messages.length - 1; i >= 0; i--) {
-                    if (messages[i].role === 'bot') return i;
+        function saveLocalChats() {
+            try {
+                const compactChats = chats.slice(0, 20).map(c => ({
+                    id: c.id,
+                    name: c.name,
+                    pinned: !!c.pinned,
+                    unread: !!c.unread,
+                    messages: (c.messages || []).slice(-60).map(m => ({
+                        role: m.role,
+                        text: m.text,
+                        file_name: m.file_name || null,
+                        elapsed: m.elapsed || null,
+                        vote: m.vote || null,
+                        meta: m.meta || null,
+                    })),
+                }));
+                localStorage.setItem(STORAGE_CHATS_KEY, JSON.stringify(compactChats));
+                if (activeChatId) localStorage.setItem(STORAGE_ACTIVE_CHAT_KEY, activeChatId);
+            } catch (e) {}
+        }
+
+        function getActiveChat() {
+            return chats.find(c => c.id === activeChatId) || null;
+        }
+
+        function createNewChat() {
+            const newId = String(Date.now());
+            const newChat = { id: newId, name: 'Новый чат', pinned: false, unread: false, messages: [] };
+            chats.unshift(newChat);
+            activeChatId = newId;
+            saveLocalChats();
+            renderChats();
+            renderActiveChat();
+            if (isAuthenticated) {
+                fetch('/api/chats/create', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ id: newId, name: 'Новый чат', pinned: false }),
+                }).catch(() => {});
+            }
+            if (window.innerWidth <= 1024) {
+                document.getElementById('sidebar').classList.remove('mobile-open');
+                document.getElementById('sidebar-overlay').classList.remove('active');
+            }
+        }
+
+        function selectChat(id) {
+            activeChatId = id;
+            const ch = getActiveChat();
+            if (ch && ch.unread) {
+                ch.unread = false;
+                if (isAuthenticated) {
+                    fetch(`/api/chats/${encodeURIComponent(id)}/meta`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ unread: false }),
+                    }).catch(() => {});
                 }
-                return -1;
-            })();
+            }
+            saveLocalChats();
+            renderChats();
+            renderActiveChat();
+            if (window.innerWidth <= 1024) {
+                document.getElementById('sidebar').classList.remove('mobile-open');
+                document.getElementById('sidebar-overlay').classList.remove('active');
+            }
+        }
 
-            messages.forEach((msg, idx) => {
-                const row = document.createElement('div');
-                row.className = `msg-row ${msg.role === 'user' ? 'user-row' : 'bot-row'}`;
+        function renderChats() {
+            const listEl = document.getElementById('chats-list');
+            const countEl = document.getElementById('chat-count');
+            const query = (document.getElementById('sidebar-chat-search')?.value || '').trim().toLowerCase();
 
-                if (msg.role === 'user') {
-                    const bubble = document.createElement('div');
-                    bubble.className = 'msg-user';
-                    let html = '';
-                    if (msg.file_data) html += `<img src="${msg.file_data}" class="chat-image-thumb" alt="Фото" />`;
-                    else if (msg.file_name) html += `<div class="file-preview-tag">📎 ${escapeHtml(msg.file_name)}</div>`;
-                    if (msg.text) html += `<div>${escapeHtml(msg.text)}</div>`;
-                    bubble.innerHTML = html;
-                    row.appendChild(bubble);
-                } else {
-                    if (idx === lastBotIdx && typeof msg.elapsedSec === 'number') {
-                        const timerEl = document.createElement('div');
-                        timerEl.className = 'think-timer';
-                        timerEl.textContent = `Думал ${msg.elapsedSec.toFixed(1)} сек`;
-                        row.appendChild(timerEl);
-                    }
-                    const bubble = document.createElement('div');
-                    bubble.className = msg.isNotice ? 'msg-bot msg-info-notice' : 'msg-bot';
-                    renderMarkdownInto(bubble, msg.text || '');
-                    row.appendChild(bubble);
-
-                    if (!msg.isNotice) {
-                        const actions = document.createElement('div');
-                        actions.className = 'bot-actions-bar';
-
-                        const copyBtn = document.createElement('button');
-                        copyBtn.type = 'button';
-                        copyBtn.className = 'bot-quick-btn';
-                        copyBtn.textContent = 'Копировать';
-                        copyBtn.onclick = () => copyBotMessage(msg.text || '');
-                        actions.appendChild(copyBtn);
-
-                        const speakBtn = document.createElement('button');
-                        speakBtn.type = 'button';
-                        speakBtn.className = 'bot-quick-btn';
-                        speakBtn.textContent = 'Озвучить';
-                        speakBtn.onclick = () => speakText(msg.text || '');
-                        actions.appendChild(speakBtn);
-
-                        const docBtn = document.createElement('button');
-                        docBtn.type = 'button';
-                        docBtn.className = 'bot-quick-btn';
-                        docBtn.textContent = 'DOC';
-                        docBtn.onclick = () => exportBotAnswerToDoc(bubble);
-                        actions.appendChild(docBtn);
-
-                        const pdfBtn = document.createElement('button');
-                        pdfBtn.type = 'button';
-                        pdfBtn.className = 'bot-quick-btn';
-                        pdfBtn.textContent = 'PDF';
-                        pdfBtn.onclick = () => exportBotAnswerToPdf(bubble);
-                        actions.appendChild(pdfBtn);
-
-                        const upBtn = document.createElement('button');
-                        upBtn.type = 'button';
-                        upBtn.className = `bot-quick-btn ${msg.vote === 'up' ? 'active-vote' : ''}`;
-                        upBtn.textContent = '👍';
-                        upBtn.onclick = () => { msg.vote = 'up'; saveState(); showToast('Оценка учтена'); };
-                        actions.appendChild(upBtn);
-
-                        const downBtn = document.createElement('button');
-                        downBtn.type = 'button';
-                        downBtn.className = `bot-quick-btn ${msg.vote === 'down' ? 'active-vote' : ''}`;
-                        downBtn.textContent = '👎';
-                        downBtn.onclick = () => { msg.vote = 'down'; saveState(); showToast('Оценка учтена'); };
-                        actions.appendChild(downBtn);
-
-                        if (idx === lastBotIdx) {
-                            const regenBtn = document.createElement('button');
-                            regenBtn.type = 'button';
-                            regenBtn.className = 'bot-quick-btn';
-                            regenBtn.textContent = 'Повторить';
-                            regenBtn.onclick = () => regenerateLastPrompt();
-                            actions.appendChild(regenBtn);
-
-                            const contBtn = document.createElement('button');
-                            contBtn.type = 'button';
-                            contBtn.className = 'bot-quick-btn';
-                            contBtn.textContent = 'Продолжить';
-                            contBtn.onclick = () => continueDiscussion();
-                            actions.appendChild(contBtn);
-                        }
-                        row.appendChild(actions);
-                    }
-                }
-
-                chatContainer.appendChild(row);
+            const sorted = [...chats].sort((a, b) => {
+                if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+                return Number(b.id) - Number(a.id);
             });
 
-            chatContainer.scrollTop = chatContainer.scrollHeight;
+            const filtered = query
+                ? sorted.filter(c => (c.name || '').toLowerCase().includes(query) || (c.messages || []).some(m => (m.text || '').toLowerCase().includes(query)))
+                : sorted;
+
+            if (countEl) countEl.textContent = String(filtered.length);
+            listEl.textContent = '';
+
+            filtered.forEach(c => {
+                const item = document.createElement('div');
+                item.className = `chat-item${c.id === activeChatId ? ' active' : ''}${c.pinned ? ' pinned' : ''}`;
+                item.addEventListener('click', () => selectChat(c.id));
+
+                const titleSpan = document.createElement('span');
+                titleSpan.className = 'chat-item-title';
+                titleSpan.textContent = `${c.pinned ? '📌 ' : ''}${c.name || 'Новый чат'}`;
+                item.appendChild(titleSpan);
+
+                if (c.unread) {
+                    const dot = document.createElement('span');
+                    dot.className = 'unread-dot';
+                    item.appendChild(dot);
+                }
+
+                const moreBtn = document.createElement('button');
+                moreBtn.type = 'button';
+                moreBtn.className = 'chat-icon-btn';
+                moreBtn.title = 'Действия';
+                moreBtn.textContent = '⋯';
+                moreBtn.addEventListener('click', (event) => {
+                    event.stopPropagation();
+                    openChatPopover(event, String(c.id));
+                });
+                item.appendChild(moreBtn);
+
+                listEl.appendChild(item);
+            });
         }
 
-        function streamBotResponse(activeChat, fullText, elapsedSec, isNotice) {
-            stopActiveAnimations();
-            activeChat.messages.forEach(m => { if (m.role === 'bot') delete m.elapsedSec; });
+        function openChatPopover(ev, chatId) {
+            closeModelPopover();
+            popoverTargetChatId = chatId;
+            const ch = chats.find(c => c.id === chatId);
+            const pop = document.getElementById('chat-action-popover');
+            const delBtn = document.getElementById('cmenu-delete');
+            const pinLbl = document.getElementById('cmenu-pin-label');
+            const unreadLbl = document.getElementById('cmenu-unread-label');
+            if (delBtn) delBtn.style.display = chats.length > 1 ? 'flex' : 'none';
+            if (pinLbl) pinLbl.textContent = ch && ch.pinned ? 'Открепить' : 'Закрепить';
+            if (unreadLbl) unreadLbl.textContent = ch && ch.unread ? 'Отметить прочитанным' : 'Отметить непрочитанным';
 
-            activeChat.messages.push({ role: 'bot', text: fullText, isNotice, elapsedSec });
-            localStorage.setItem('rubinov_chats_v60', JSON.stringify(chats));
-            localStorage.setItem('rubinov_active_chat_v60', currentChatId);
+            const rect = ev.currentTarget.getBoundingClientRect();
+            pop.style.top = `${Math.min(window.innerHeight - 250, rect.bottom + 4)}px`;
+            pop.style.left = `${Math.min(window.innerWidth - 235, Math.max(12, rect.left - 170))}px`;
+            pop.classList.add('open');
+        }
 
-            renderMessages(activeChat.messages);
+        function closeChatPopover() {
+            const pop = document.getElementById('chat-action-popover');
+            if (pop) pop.classList.remove('open');
+        }
 
-            const botBubbles = document.querySelectorAll('#chat-container .msg-row.bot-row .msg-bot');
-            const targetBubble = botBubbles[botBubbles.length - 1];
-            if (!targetBubble) return;
+        function menuExportChat() {
+            const ch = chats.find(c => c.id === popoverTargetChatId);
+            closeChatPopover();
+            if (!ch) return;
+            const lines = (ch.messages || []).map(m => `[${m.role === 'user' ? 'Пользователь' : 'Rubinov AI'}]: ${m.text || ''}`);
+            const blob = new Blob([lines.join('\n\n')], { type: 'text/plain;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `${(ch.name || 'chat').replace(/[^\wа-яА-ЯёЁ_-]+/g, '_')}.txt`;
+            a.click();
+            URL.revokeObjectURL(url);
+            showToast('Чат экспортирован');
+        }
 
-            const plain = stripColorTagsForStream(fullText || '');
-            const hasRichBlocks = plain.includes('<img ') || /(^|\n)\s*\|.+\|/.test(plain) || /(^|\n)\s*```/.test(plain);
-            if (!plain || hasRichBlocks) {
-                renderMarkdownInto(targetBubble, fullText);
+        function menuShareChat() {
+            const ch = chats.find(c => c.id === popoverTargetChatId);
+            closeChatPopover();
+            if (!ch) return;
+            const txt = (ch.messages || []).map(m => `${m.role === 'user' ? 'Вы' : 'Rubinov AI'}: ${m.text || ''}`).join('\n\n');
+            navigator.clipboard.writeText(txt).then(() => showToast('Переписка скопирована'));
+        }
+
+        function menuTogglePinChat() {
+            const ch = chats.find(c => c.id === popoverTargetChatId);
+            closeChatPopover();
+            if (!ch) return;
+            ch.pinned = !ch.pinned;
+            saveLocalChats();
+            renderChats();
+            if (isAuthenticated) {
+                fetch(`/api/chats/${encodeURIComponent(ch.id)}/pin`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ pinned: ch.pinned }),
+                }).catch(() => {});
+            }
+        }
+
+        function menuRenameChat() {
+            const ch = chats.find(c => c.id === popoverTargetChatId);
+            closeChatPopover();
+            if (!ch) return;
+            const nextName = prompt('Новое название чата:', ch.name || 'Новый чат');
+            if (!nextName || !nextName.trim()) return;
+            ch.name = nextName.trim().slice(0, 60);
+            saveLocalChats();
+            renderChats();
+            if (ch.id === activeChatId) {
+                document.getElementById('current-chat-title').textContent = ch.name;
+            }
+            if (isAuthenticated) {
+                fetch(`/api/chats/${encodeURIComponent(ch.id)}/meta`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ name: ch.name }),
+                }).catch(() => {});
+            }
+        }
+
+        function menuToggleUnreadChat() {
+            const ch = chats.find(c => c.id === popoverTargetChatId);
+            closeChatPopover();
+            if (!ch) return;
+            ch.unread = !ch.unread;
+            saveLocalChats();
+            renderChats();
+            if (isAuthenticated) {
+                fetch(`/api/chats/${encodeURIComponent(ch.id)}/meta`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ unread: ch.unread }),
+                }).catch(() => {});
+            }
+        }
+
+        function menuClearChat() {
+            const ch = chats.find(c => c.id === popoverTargetChatId);
+            closeChatPopover();
+            if (!ch) return;
+            if (!confirm('Очистить все сообщения в этом чате?')) return;
+            ch.messages = [];
+            ch.name = 'Новый чат';
+            ch.unread = false;
+            saveLocalChats();
+            renderChats();
+            if (ch.id === activeChatId) renderActiveChat();
+            if (isAuthenticated) {
+                fetch(`/api/chats/${encodeURIComponent(ch.id)}/clear`, { method: 'POST' }).catch(() => {});
+            }
+        }
+
+        function menuDeleteChat() {
+            const targetId = popoverTargetChatId;
+            closeChatPopover();
+            if (chats.length <= 1) return;
+            chats = chats.filter(c => c.id !== targetId);
+            if (activeChatId === targetId) activeChatId = chats[0].id;
+            saveLocalChats();
+            renderChats();
+            renderActiveChat();
+            if (isAuthenticated) {
+                fetch(`/api/chats/${encodeURIComponent(targetId)}`, { method: 'DELETE' }).catch(() => {});
+            }
+        }
+
+        function renderActiveChat() {
+            const container = document.getElementById('chat-container');
+            const welcome = document.getElementById('welcome-dashboard');
+            const titleEl = document.getElementById('current-chat-title');
+            const ch = getActiveChat();
+
+            if (titleEl) titleEl.textContent = ch ? (ch.name || 'Новый чат') : 'Новый чат';
+
+            Array.from(container.children).forEach(el => {
+                if (el.id !== 'welcome-dashboard') el.remove();
+            });
+
+            if (!ch || !ch.messages || ch.messages.length === 0) {
+                if (welcome) welcome.style.display = 'flex';
                 return;
             }
 
-            let pos = 0;
-            const step = Math.max(3, Math.ceil(plain.length / 75));
-            targetBubble.textContent = '';
-
-            streamInterval = setInterval(() => {
-                pos = Math.min(plain.length, pos + step);
-                targetBubble.textContent = plain.slice(0, pos);
-
-                if (pos >= plain.length) {
-                    clearInterval(streamInterval);
-                    streamInterval = null;
-                    renderMarkdownInto(targetBubble, fullText);
-                    document.getElementById('chat-container').scrollTop = document.getElementById('chat-container').scrollHeight;
-                }
-            }, 18);
+            if (welcome) welcome.style.display = 'none';
+            ch.messages.forEach((m, idx) => appendMessageToDOM(m.role, m.text, m.file_name, m.file_data, m.elapsed, m.vote, idx, m.meta || null));
+            container.scrollTop = container.scrollHeight;
         }
 
-        function handleKeyPress(e) {
+        function appendMessageToDOM(role, text, fileName = null, fileDataUrl = null, elapsed = null, vote = null, msgIndex = null, meta = null) {
+            const container = document.getElementById('chat-container');
+            const welcome = document.getElementById('welcome-dashboard');
+            if (welcome) welcome.style.display = 'none';
+
+            const row = document.createElement('div');
+            row.className = `msg-row ${role === 'user' ? 'user-row' : 'bot-row'}`;
+
+            if (role === 'user') {
+                const bubble = document.createElement('div');
+                bubble.className = 'msg-user';
+
+                if (fileDataUrl && ALLOWED_IMAGE_DATA_RE.test(fileDataUrl)) {
+                    const img = document.createElement('img');
+                    img.className = 'chat-image-thumb';
+                    img.src = fileDataUrl;
+                    img.alt = fileName || 'image';
+                    bubble.appendChild(img);
+                } else if (fileName) {
+                    const tag = document.createElement('div');
+                    tag.className = 'file-preview-tag';
+                    tag.textContent = `📎 ${fileName}`;
+                    bubble.appendChild(tag);
+                }
+
+                if (text) {
+                    const txtDiv = document.createElement('div');
+                    txtDiv.textContent = text;
+                    bubble.appendChild(txtDiv);
+                }
+                row.appendChild(bubble);
+            } else {
+                if (elapsed) {
+                    const timerDiv = document.createElement('div');
+                    timerDiv.className = 'think-timer';
+                    timerDiv.textContent = `Ответ за ${elapsed} сек.`;
+                    row.appendChild(timerDiv);
+                }
+                const bubble = document.createElement('div');
+                bubble.className = 'msg-bot';
+                renderMarkdownInto(bubble, text);
+                const gPanel = buildGroundingPanel(meta);
+                if (gPanel) bubble.appendChild(gPanel);
+                row.appendChild(bubble);
+
+                const bar = document.createElement('div');
+                bar.className = 'bot-actions-bar';
+
+                const copyBtn = document.createElement('button');
+                copyBtn.type = 'button';
+                copyBtn.className = 'bot-quick-btn';
+                copyBtn.textContent = 'Копировать';
+                copyBtn.onclick = () => navigator.clipboard.writeText(text || '').then(() => showToast('Ответ скопирован'));
+
+                const speakBtn = document.createElement('button');
+                speakBtn.type = 'button';
+                speakBtn.className = 'bot-quick-btn';
+                speakBtn.textContent = 'Озвучить';
+                speakBtn.onclick = () => speakText(text || '');
+
+                const upBtn = document.createElement('button');
+                upBtn.type = 'button';
+                upBtn.className = `bot-quick-btn${vote === 'up' ? ' active-vote' : ''}`;
+                upBtn.textContent = '👍';
+                upBtn.onclick = () => setMessageVote(msgIndex, 'up');
+
+                const downBtn = document.createElement('button');
+                downBtn.type = 'button';
+                downBtn.className = `bot-quick-btn${vote === 'down' ? ' active-vote' : ''}`;
+                downBtn.textContent = '👎';
+                downBtn.onclick = () => setMessageVote(msgIndex, 'down');
+
+                bar.appendChild(copyBtn);
+                bar.appendChild(speakBtn);
+                bar.appendChild(upBtn);
+                bar.appendChild(downBtn);
+                row.appendChild(bar);
+            }
+
+            container.appendChild(row);
+            container.scrollTop = container.scrollHeight;
+        }
+
+        function setMessageVote(msgIndex, voteVal) {
+            const ch = getActiveChat();
+            if (!ch || msgIndex === null || !ch.messages[msgIndex]) return;
+            ch.messages[msgIndex].vote = ch.messages[msgIndex].vote === voteVal ? null : voteVal;
+            saveLocalChats();
+            renderActiveChat();
+        }
+
+        function speakText(text) {
+            if (!('speechSynthesis' in window)) {
+                showToast('Озвучивание не поддерживается в этом браузере');
+                return;
+            }
+            const clean = String(text || '').replace(/<[^>]+>/g, ' ').replace(/[#*`>_-]+/g, ' ').trim();
+            if (!clean) return;
+            window.speechSynthesis.cancel();
+            if (lastSpokenText === clean && window.speechSynthesis.speaking) {
+                lastSpokenText = '';
+                return;
+            }
+            lastSpokenText = clean;
+            const utt = new SpeechSynthesisUtterance(clean.slice(0, 1500));
+            utt.lang = 'ru-RU';
+            window.speechSynthesis.speak(utt);
+        }
+
+        function toggleVoiceInput() {
+            const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!SR) {
+                showToast('Голосовой ввод недоступен в этом браузере');
+                return;
+            }
+            const btn = document.getElementById('voice-btn');
+            const lbl = document.getElementById('voice-label');
+            if (isRecording && recognition) {
+                recognition.stop();
+                return;
+            }
+            recognition = new SR();
+            recognition.lang = 'ru-RU';
+            recognition.interimResults = false;
+            recognition.onstart = () => {
+                isRecording = true;
+                btn.classList.add('recording');
+                lbl.textContent = 'Стоп';
+            };
+            recognition.onresult = (e) => {
+                const transcript = e.results?.[0]?.[0]?.transcript || '';
+                const inp = document.getElementById('prompt-input');
+                inp.value = (inp.value ? inp.value + ' ' : '') + transcript;
+                inp.focus();
+            };
+            recognition.onend = () => {
+                isRecording = false;
+                btn.classList.remove('recording');
+                lbl.textContent = 'Голос';
+            };
+            recognition.onerror = () => {
+                isRecording = false;
+                btn.classList.remove('recording');
+                lbl.textContent = 'Голос';
+            };
+            recognition.start();
+        }
+
+        function useQuickPrompt(txt) {
+            const inp = document.getElementById('prompt-input');
+            inp.value = txt;
+            inp.focus();
+            handleActionClick();
+        }
+
+        function handleInputKeyDown(e) {
             if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
-                handleActionButton();
+                if (!isGenerating) handleActionClick();
             }
         }
 
-        function handleFileSelect(e) {
-            const file = e.target.files[0];
-            if (!file) return;
-            selectedFile = file;
+        function handleFileSelected(e) {
+            const f = e.target.files?.[0];
+            if (!f) return;
+            const allowedTypes = ['image/png', 'image/jpeg', 'image/gif', 'image/webp'];
+            if (!allowedTypes.includes(f.type)) {
+                showToast('Поддерживаются только PNG, JPEG, GIF и WebP');
+                e.target.value = '';
+                return;
+            }
+            if (f.size > 8 * 1024 * 1024) {
+                showToast('Файл больше 8 МБ');
+                e.target.value = '';
+                return;
+            }
+            selectedFile = f;
+            document.getElementById('file-name-label').textContent = `📎 ${f.name}`;
+            document.getElementById('file-info-bar').style.display = 'flex';
             const reader = new FileReader();
-            reader.onload = function(uploadEvent) {
-                selectedFileBase64 = uploadEvent.target.result;
-                document.getElementById('file-name-text').textContent = `📎 ${file.name}`;
-                document.getElementById('file-info-bar').style.display = 'flex';
-            };
-            reader.readAsDataURL(file);
+            reader.onload = () => { selectedFileDataUrl = reader.result; };
+            reader.readAsDataURL(f);
         }
 
-        function removeSelectedFile() {
+        function clearSelectedFile() {
             selectedFile = null;
-            selectedFileBase64 = null;
+            selectedFileDataUrl = null;
             document.getElementById('file-input').value = '';
             document.getElementById('file-info-bar').style.display = 'none';
         }
 
-        function setGeneratingState(generating) {
-            isGenerating = generating;
-            const btn = document.getElementById('action-btn');
-            if (generating) {
-                btn.textContent = 'Стоп';
-                btn.classList.add('cancel-mode');
-            } else {
-                btn.textContent = 'Отправить';
-                btn.classList.remove('cancel-mode');
+        function handleActionClick() {
+            if (isGenerating) {
+                if (activeStreamId) {
+                    fetch('/api/chat/stop', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ stream_id: activeStreamId }),
+                    }).catch(() => {});
+                }
+                if (abortController) abortController.abort();
+                return;
+            }
+            sendMessage();
+        }
+
+        async function sendMessage() {
+            const inp = document.getElementById('prompt-input');
+            const promptText = (inp.value || '').trim();
+            if (!promptText && !selectedFile) return;
+
+            let ch = getActiveChat();
+            if (!ch) {
+                createNewChat();
+                ch = getActiveChat();
+            }
+
+            if (!ch.name || ch.name === 'Новый чат') {
+                const candidate = promptText.split(/[.!?\n]/)[0].trim().slice(0, 45);
+                if (candidate) {
+                    ch.name = candidate;
+                    document.getElementById('current-chat-title').textContent = ch.name;
+                }
+            }
+
+            const attachedFile = selectedFile;
+            const attachedFileName = attachedFile ? attachedFile.name : null;
+            const attachedFileUrl = selectedFileDataUrl;
+
+            const historySnapshot = (ch.messages || []).slice(-6).map(m => ({ role: m.role, text: m.text }));
+            ch.messages.push({ role: 'user', text: promptText, file_name: attachedFileName, file_data: attachedFileUrl });
+            saveLocalChats();
+            renderChats();
+            renderActiveChat();
+
+            inp.value = '';
+            clearSelectedFile();
+
+            isGenerating = true;
+            abortController = new AbortController();
+            activeStreamId = `s_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const actionBtn = document.getElementById('action-btn');
+            actionBtn.textContent = 'Стоп';
+            actionBtn.classList.add('cancel-mode');
+
+            const container = document.getElementById('chat-container');
+            const startedAt = Date.now();
+
+            const streamRow = document.createElement('div');
+            streamRow.className = 'msg-row bot-row';
+            streamRow.id = 'active-stream-row';
+
+            const timerDiv = document.createElement('div');
+            timerDiv.className = 'think-timer';
+            timerDiv.id = 'stream-timer';
+            timerDiv.textContent = 'Генерация... 0.0с';
+            streamRow.appendChild(timerDiv);
+
+            const streamBubble = document.createElement('div');
+            streamBubble.className = 'msg-bot';
+            streamBubble.innerHTML = `<div class="loader-box"><div class="spinner"></div><span>Подключаюсь к модели...</span></div>`;
+            streamRow.appendChild(streamBubble);
+            container.appendChild(streamRow);
+            container.scrollTop = container.scrollHeight;
+
+            const timerInterval = setInterval(() => {
+                const el = document.getElementById('stream-timer');
+                if (el) el.textContent = `Генерация... ${((Date.now() - startedAt) / 1000).toFixed(1)}с`;
+            }, 100);
+
+            let streamedText = '';
+            let streamMeta = null;
+            let wasAborted = false;
+
+            try {
+                const formData = new FormData();
+                formData.append('prompt', promptText);
+                formData.append('model_version', selectedModelVersion);
+                formData.append('mode', selectedMode);
+                formData.append('chat_id', ch.id);
+                formData.append('stream_id', activeStreamId);
+                formData.append('history_json', JSON.stringify(historySnapshot));
+                if (attachedFile) formData.append('file', attachedFile);
+
+                const res = await fetch('/api/chat', {
+                    method: 'POST',
+                    body: formData,
+                    signal: abortController.signal,
+                });
+
+                if (!res.ok) {
+                    const errData = await res.json().catch(() => ({}));
+                    throw new Error(errData.detail || 'Ошибка сервера');
+                }
+
+                if (!res.body) {
+                    throw new Error('Поток ответа недоступен');
+                }
+
+                const reader = res.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                let buffer = '';
+
+                while (true) {
+                    const { value, done } = await reader.read();
+                    if (done) break;
+                    buffer += decoder.decode(value, { stream: true });
+                    const parts = buffer.split('\n\n');
+                    buffer = parts.pop() || '';
+
+                    for (const pkt of parts) {
+                        const dataLines = pkt
+                            .split('\n')
+                            .filter(line => line.startsWith('data:'))
+                            .map(line => line.slice(5).trim());
+                        if (!dataLines.length) continue;
+                        const payload = JSON.parse(dataLines.join('\n'));
+
+                        if (payload.type === 'meta') {
+                            streamMeta = {
+                                model_id: payload.model_id,
+                                model_label: payload.model_label,
+                                search_used: false,
+                                sources: [],
+                            };
+                        } else if (payload.type === 'chunk') {
+                            streamedText += payload.text || '';
+                            renderMarkdownInto(streamBubble, streamedText);
+                            container.scrollTop = container.scrollHeight;
+                        } else if (payload.type === 'done') {
+                            if (typeof payload.response === 'string' && payload.response.trim()) {
+                                streamedText = payload.response;
+                            }
+                            streamMeta = {
+                                model_id: payload.model_id || (streamMeta && streamMeta.model_id) || '',
+                                model_label: payload.model_label || (streamMeta && streamMeta.model_label) || '',
+                                search_used: !!payload.search_used,
+                                sources: Array.isArray(payload.sources) ? payload.sources : [],
+                            };
+                        } else if (payload.type === 'aborted') {
+                            wasAborted = true;
+                        } else if (payload.type === 'error') {
+                            throw new Error(payload.detail || 'Ошибка генерации');
+                        }
+                    }
+                }
+
+                const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+                const finalText = wasAborted
+                    ? (streamedText ? `${streamedText}\n\n*Генерация остановлена.*` : 'Генерация остановлена.')
+                    : streamedText;
+
+                ch.messages.push({
+                    role: 'bot',
+                    text: finalText,
+                    elapsed,
+                    vote: null,
+                    meta: streamMeta,
+                });
+                saveLocalChats();
+                refreshStatusOnly();
+            } catch (err) {
+                const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+                const isAbort = err.name === 'AbortError' || wasAborted;
+                const msg = isAbort
+                    ? (streamedText ? `${streamedText}\n\n*Генерация остановлена.*` : 'Генерация остановлена.')
+                    : `Ошибка: ${err.message}`;
+                ch.messages.push({ role: 'bot', text: msg, elapsed, vote: null, meta: streamMeta });
+                saveLocalChats();
+            } finally {
+                clearInterval(timerInterval);
+                const sRow = document.getElementById('active-stream-row');
+                if (sRow) sRow.remove();
+                isGenerating = false;
+                abortController = null;
+                activeStreamId = null;
+                actionBtn.textContent = 'Отправить';
+                actionBtn.classList.remove('cancel-mode');
+                renderActiveChat();
             }
         }
 
-        function handleActionButton() {
-            closeChatActionPopover();
-            closeModelPopover();
-            if (isGenerating) {
-                if (activeController) {
-                    activeController.abort();
-                    activeController = null;
+        function toggleTicketFloatingWindow() {
+            if (!isAuthenticated) {
+                showToast('Войдите через Google, чтобы написать в поддержку');
+                return;
+            }
+            document.body.classList.toggle('ticket-window-open');
+            if (document.body.classList.contains('ticket-window-open')) {
+                loadMyTickets();
+            }
+        }
+
+        async function loadMyTickets() {
+            if (!isAuthenticated) return;
+            try {
+                const res = await fetch('/api/tickets/my');
+                const data = await res.json();
+                userTickets = data.tickets || [];
+                const sel = document.getElementById('tfw-ticket-select');
+                if (!sel) return;
+                sel.textContent = '';
+
+                if (userTickets.length === 0) {
+                    const opt = document.createElement('option');
+                    opt.value = '';
+                    opt.textContent = 'Новый тикет';
+                    sel.appendChild(opt);
+                    isDraftingNewTicket = true;
+                    renderFloatingTicketThread(null);
+                    return;
                 }
-                stopActiveAnimations();
-                setGeneratingState(false);
-                removeLoader();
+
+                userTickets.forEach(t => {
+                    const opt = document.createElement('option');
+                    opt.value = String(t.id);
+                    opt.textContent = `#${t.id} · ${t.category} (${t.status})`;
+                    sel.appendChild(opt);
+                });
+
+                if (!activeTicketId || !userTickets.some(t => String(t.id) === String(activeTicketId))) {
+                    activeTicketId = String(userTickets[0].id);
+                }
+                sel.value = isDraftingNewTicket ? '' : String(activeTicketId);
+                const current = userTickets.find(t => String(t.id) === String(activeTicketId));
+                renderFloatingTicketThread(isDraftingNewTicket ? null : current);
+
+                if (userTickets.some(t => (t.unread_count || 0) > 0)) {
+                    await fetch('/api/tickets/my/mark-read', { method: 'POST' });
+                    refreshStatusOnly();
+                }
+            } catch (e) {}
+        }
+
+        function selectUserTicket(val) {
+            if (!val) {
+                startNewTicketDraft();
+                return;
+            }
+            isDraftingNewTicket = false;
+            activeTicketId = val;
+            const current = userTickets.find(t => String(t.id) === String(val));
+            renderFloatingTicketThread(current);
+        }
+
+        function startNewTicketDraft() {
+            isDraftingNewTicket = true;
+            const sel = document.getElementById('tfw-ticket-select');
+            if (sel) sel.value = '';
+            renderFloatingTicketThread(null);
+        }
+
+        function renderFloatingTicketThread(ticket) {
+            const body = document.getElementById('tfw-messages-body');
+            if (!body) return;
+            body.textContent = '';
+
+            if (!ticket) {
+                const info = document.createElement('div');
+                info.className = 'tg-bubble bot';
+                info.textContent = 'Опишите ваш вопрос или проблему ниже — обращение попадёт в очередь поддержки.';
+                body.appendChild(info);
                 return;
             }
 
-            const input = document.getElementById('prompt-input');
-            const text = input.value.trim();
-            if (!text && !selectedFile) return;
+            (ticket.messages || []).forEach(m => {
+                const b = document.createElement('div');
+                const cls = m.sender_role === 'admin' ? 'admin' : (m.sender_role === 'bot' ? 'bot' : 'mine');
+                b.className = `tg-bubble ${cls}`;
 
-            const activeChat = chats.find(c => c.id === currentChatId);
-            if (!activeChat) return;
+                const meta = document.createElement('div');
+                meta.className = 'tg-meta';
+                meta.textContent = `${m.sender} · ${String(m.created_at || '').slice(0, 16)}`;
 
-            stopActiveAnimations();
-            activeChat.messages.forEach(m => { if (m.role === 'bot') delete m.elapsedSec; });
+                const txt = document.createElement('div');
+                txt.textContent = m.message;
 
-            const historySnapshot = activeChat.messages
-                .filter(m => !m.isNotice)
-                .slice(-6)
-                .map(m => ({ role: m.role, text: m.text }));
+                b.appendChild(meta);
+                b.appendChild(txt);
+                body.appendChild(b);
+            });
+            body.scrollTop = body.scrollHeight;
+        }
 
-            const isFirstMessage = activeChat.messages.length === 0 || /^Новый (диалог|чат)(\s+\d+)?$/i.test((activeChat.name || '').trim());
-            if (isFirstMessage) {
-                activeChat.name = buildTitleFromFirstSentence(text, Boolean(selectedFile));
+        async function sendFloatingTicketMessage(e) {
+            e.preventDefault();
+            const inp = document.getElementById('tfw-input');
+            const hint = document.getElementById('tfw-spam-hint');
+            const catSel = document.getElementById('tfw-category-select');
+            const msg = (inp.value || '').trim();
+            if (!msg) return;
+            if (hint) { hint.style.display = 'none'; hint.textContent = ''; }
+
+            try {
+                let res;
+                if (isDraftingNewTicket || !activeTicketId) {
+                    res = await fetch('/api/tickets/create', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ message: msg, category: catSel ? catSel.value : 'Общий вопрос' }),
+                    });
+                } else {
+                    res = await fetch(`/api/tickets/${encodeURIComponent(activeTicketId)}/reply`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ message: msg }),
+                    });
+                }
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || 'Не удалось отправить');
+                if (data.ticket_id) {
+                    activeTicketId = String(data.ticket_id);
+                    isDraftingNewTicket = false;
+                }
+                inp.value = '';
+                await loadMyTickets();
+            } catch (err) {
+                if (hint) {
+                    hint.textContent = err.message;
+                    hint.style.display = 'block';
+                } else {
+                    showToast(err.message);
+                }
+            }
+        }
+
+        function toggleAdminModal(show) {
+            const modal = document.getElementById('admin-modal');
+            if (!modal) return;
+            modal.classList.toggle('active', !!show);
+            if (show) refreshAdminData();
+        }
+
+        function switchAdminTab(tabName) {
+            ['users', 'tickets', 'logs'].forEach(t => {
+                const el = document.getElementById(`admin-tab-${t}`);
+                const btn = document.getElementById(`tab-${t}-btn`);
+                if (el) el.style.display = t === tabName ? 'flex' : 'none';
+                if (btn) btn.classList.toggle('active', t === tabName);
+            });
+        }
+
+        async function refreshAdminData() {
+            await Promise.all([loadAdminUsers(), loadAdminTickets(), loadAdminLogs()]);
+            updateAdminStats();
+        }
+
+        function updateAdminStats() {
+            const totalEl = document.getElementById('adm-stat-total');
+            const vipEl = document.getElementById('adm-stat-vip');
+            const banEl = document.getElementById('adm-stat-banned');
+            const tktEl = document.getElementById('adm-stat-tickets');
+            if (totalEl) totalEl.textContent = String(adminUsersCache.length);
+            if (vipEl) vipEl.textContent = String(adminUsersCache.filter(u => u.status === 'vip' || u.status === 'admin').length);
+            if (banEl) banEl.textContent = String(adminUsersCache.filter(u => u.status === 'banned').length);
+            if (tktEl) tktEl.textContent = String(adminTicketsCache.filter(t => t.status === 'open').length);
+        }
+
+        async function loadAdminUsers() {
+            try {
+                const res = await fetch('/api/admin/users');
+                const data = await res.json();
+                adminUsersCache = data.users || [];
+                renderUsersTable();
+            } catch (e) {}
+        }
+
+        function filterAdminUsers(statusFilter, btnEl) {
+            adminUserFilter = statusFilter;
+            document.querySelectorAll('#admin-tab-users .filter-btn').forEach(b => b.classList.remove('active'));
+            if (btnEl) btnEl.classList.add('active');
+            renderUsersTable();
+        }
+
+        function handleAdminSearchInput() {
+            renderUsersTable();
+            renderAdminTickets();
+        }
+
+        function renderUsersTable() {
+            const tbody = document.getElementById('admin-users-list');
+            const shownEl = document.getElementById('adm-users-shown-count');
+            if (!tbody) return;
+            const q = (document.getElementById('admin-search-input')?.value || '').trim().toLowerCase();
+
+            const list = adminUsersCache.filter(u => {
+                if (adminUserFilter !== 'all' && u.status !== adminUserFilter) return false;
+                if (q && !(u.email || '').toLowerCase().includes(q)) return false;
+                return true;
+            });
+
+            if (shownEl) shownEl.textContent = String(list.length);
+            tbody.textContent = '';
+
+            list.forEach(u => {
+                const tr = document.createElement('tr');
+
+                const tdEmail = document.createElement('td');
+                tdEmail.textContent = String(u.email || '');
+
+                const tdStatus = document.createElement('td');
+                const badge = document.createElement('span');
+                badge.className = `status-badge badge-${u.status || 'free'}`;
+                badge.textContent = String(u.status || 'free');
+                tdStatus.appendChild(badge);
+
+                const tdCounts = document.createElement('td');
+                tdCounts.textContent = `${u.requests_count || 0} / +${u.bonus_requests || 0}`;
+
+                const tdActions = document.createElement('td');
+                tdActions.style.display = 'flex';
+                tdActions.style.gap = '6px';
+                tdActions.style.alignItems = 'center';
+
+                const select = document.createElement('select');
+                ['free', 'vip', 'admin', 'banned'].forEach(st => {
+                    const opt = document.createElement('option');
+                    opt.value = st;
+                    opt.textContent = st;
+                    if (u.status === st) opt.selected = true;
+                    select.appendChild(opt);
+                });
+                select.addEventListener('change', () => updateUserStatus(String(u.email), select.value));
+
+                const bonusBtn = document.createElement('button');
+                bonusBtn.type = 'button';
+                bonusBtn.className = 'filter-btn';
+                bonusBtn.textContent = '+100';
+                bonusBtn.addEventListener('click', () => grantBonus(String(u.email), 100));
+
+                tdActions.appendChild(select);
+                tdActions.appendChild(bonusBtn);
+
+                tr.appendChild(tdEmail);
+                tr.appendChild(tdStatus);
+                tr.appendChild(tdCounts);
+                tr.appendChild(tdActions);
+                tbody.appendChild(tr);
+            });
+        }
+
+        async function updateUserStatus(email, newStatus) {
+            try {
+                const res = await fetch('/api/admin/update-status', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email, status: newStatus }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || 'Ошибка');
+                showToast(`Статус ${email} обновлён`);
+                await loadAdminUsers();
+                updateAdminStats();
+            } catch (err) {
+                showToast(err.message);
+            }
+        }
+
+        async function grantBonus(email, bonus) {
+            try {
+                const res = await fetch('/api/admin/update-status', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ email, add_bonus: bonus }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || 'Ошибка');
+                showToast(`Начислено +${bonus} для ${email}`);
+                await loadAdminUsers();
+                updateAdminStats();
+            } catch (err) {
+                showToast(err.message);
+            }
+        }
+
+        function setAdminTicketStatusFilter(st) {
+            adminTicketStatusFilter = st;
+            ['all', 'open', 'closed'].forEach(k => {
+                const b = document.getElementById(`tfilter-${k}`);
+                if (b) b.classList.toggle('active', k === st);
+            });
+            renderAdminTickets();
+        }
+
+        function setAdminQueueSort(sortMode) {
+            adminQueueSort = sortMode;
+            const qBtn = document.getElementById('admin-sort-queue-btn');
+            const lBtn = document.getElementById('admin-sort-latest-btn');
+            if (qBtn) qBtn.classList.toggle('active', sortMode === 'queue');
+            if (lBtn) lBtn.classList.toggle('active', sortMode === 'latest');
+            loadAdminTickets();
+        }
+
+        async function loadAdminTickets() {
+            try {
+                const res = await fetch(`/api/admin/tickets?sort=${encodeURIComponent(adminQueueSort)}`);
+                const data = await res.json();
+                adminTicketsCache = data.tickets || [];
+                renderAdminTickets();
+            } catch (e) {}
+        }
+
+        function renderAdminTickets() {
+            const box = document.getElementById('admin-tickets-list');
+            if (!box) return;
+            const q = (document.getElementById('admin-search-input')?.value || '').trim().toLowerCase();
+
+            const list = adminTicketsCache.filter(t => {
+                if (adminTicketStatusFilter !== 'all' && t.status !== adminTicketStatusFilter) return false;
+                if (q && !(`${t.id} ${t.user_email} ${t.category} ${t.message}`).toLowerCase().includes(q)) return false;
+                return true;
+            });
+
+            box.textContent = '';
+            list.forEach(t => {
+                const card = document.createElement('div');
+                card.className = `ticket-card${(t.unread_count || 0) > 0 ? ' has-unread' : ''}`;
+                card.addEventListener('click', () => openTicketDetail(t.id));
+
+                const hdr = document.createElement('div');
+                hdr.className = 'ticket-header';
+
+                const left = document.createElement('span');
+                left.textContent = `#${t.id} · ${t.user_email} · ${t.category}`;
+
+                const right = document.createElement('span');
+                right.className = `status-badge badge-${t.status === 'open' ? 'open' : 'closed'}`;
+                right.textContent = t.status;
+
+                hdr.appendChild(left);
+                hdr.appendChild(right);
+
+                const msg = document.createElement('div');
+                msg.className = 'ticket-msg';
+                msg.textContent = t.message;
+
+                card.appendChild(hdr);
+                card.appendChild(msg);
+                box.appendChild(card);
+            });
+        }
+
+        async function openTicketDetail(ticketId) {
+            activeAdminTicketDetailId = ticketId;
+            const modal = document.getElementById('ticket-detail-modal');
+            const body = document.getElementById('ticket-detail-body');
+            if (modal) modal.classList.add('active');
+            if (body) body.textContent = 'Загрузка...';
+
+            try {
+                const res = await fetch(`/api/tickets/${encodeURIComponent(ticketId)}`);
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.detail || 'Ошибка загрузки');
+
+                const t = data.ticket;
+                activeAdminTicketStatus = t.status;
+                document.getElementById('ticket-detail-title').textContent = `Тикет #${t.id}`;
+                document.getElementById('ticket-detail-sub').textContent = `${t.user_email} · ${t.category}`;
+
+                const badge = document.getElementById('ticket-detail-status-badge');
+                badge.textContent = t.status;
+                badge.className = `status-badge ${t.status === 'open' ? 'badge-open' : 'badge-closed'}`;
+
+                const toggleBtn = document.getElementById('ticket-toggle-status-btn');
+                if (toggleBtn) toggleBtn.textContent = t.status === 'open' ? 'Закрыть заявку' : 'Открыть заявку';
+
+                body.textContent = '';
+                const thread = document.createElement('div');
+                thread.className = 'ticket-thread';
+
+                (data.messages || []).forEach(m => {
+                    const b = document.createElement('div');
+                    b.className = `ticket-bubble${m.sender_role === 'admin' ? ' admin-msg' : ''}`;
+                    const meta = document.createElement('div');
+                    meta.className = 'ticket-bubble-meta';
+                    meta.textContent = `${m.sender} (${m.sender_role}) · ${String(m.created_at || '').slice(0, 16)}`;
+                    const txt = document.createElement('div');
+                    txt.textContent = m.message;
+                    b.appendChild(meta);
+                    b.appendChild(txt);
+                    thread.appendChild(b);
+                });
+                body.appendChild(thread);
+                body.scrollTop = body.scrollHeight;
+                await loadAdminTickets();
+                updateAdminStats();
+            } catch (err) {
+                if (body) body.textContent = err.message;
+            }
+        }
+
+        function closeTicketDetail() {
+            const modal = document.getElementById('ticket-detail-modal');
+            if (modal) modal.classList.remove('active');
+            activeAdminTicketDetailId = null;
+        }
+
+        async function toggleTicketStatus() {
+            if (!activeAdminTicketDetailId) return;
+            const nextStatus = activeAdminTicketStatus === 'open' ? 'closed' : 'open';
+            try {
+                const res = await fetch(`/api/tickets/${encodeURIComponent(activeAdminTicketDetailId)}/reply`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ status: nextStatus }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || 'Ошибка');
+                await openTicketDetail(activeAdminTicketDetailId);
+            } catch (err) {
+                showToast(err.message);
+            }
+        }
+
+        async function sendTicketReply(e) {
+            e.preventDefault();
+            if (!activeAdminTicketDetailId) return;
+            const inp = document.getElementById('ticket-reply-input');
+            const msg = (inp.value || '').trim();
+            if (!msg) return;
+            try {
+                const res = await fetch(`/api/tickets/${encodeURIComponent(activeAdminTicketDetailId)}/reply`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ message: msg }),
+                });
+                const data = await res.json().catch(() => ({}));
+                if (!res.ok) throw new Error(data.detail || 'Ошибка');
+                inp.value = '';
+                await openTicketDetail(activeAdminTicketDetailId);
+            } catch (err) {
+                showToast(err.message);
+            }
+        }
+
+        async function loadAdminLogs() {
+            const box = document.getElementById('admin-logs-list');
+            if (!box) return;
+            try {
+                const res = await fetch('/api/admin/logs');
+                const data = await res.json();
+                box.textContent = '';
+                (data.logs || []).forEach(l => {
+                    const row = document.createElement('div');
+                    row.className = 'ticket-card';
+                    row.style.cursor = 'default';
+                    const hdr = document.createElement('div');
+                    hdr.className = 'ticket-header';
+                    hdr.textContent = `${l.admin_email} · ${String(l.created_at || '').slice(0, 19)}`;
+                    const txt = document.createElement('div');
+                    txt.className = 'ticket-msg';
+                    txt.textContent = `${l.action}${l.target ? ' → ' + l.target : ''}`;
+                    row.appendChild(hdr);
+                    row.appendChild(txt);
+                    box.appendChild(row);
+                });
+            } catch (e) {}
+        }
+
+        async function refreshStatusOnly() {
+            try {
+                const res = await fetch('/api/status-check');
+                const st = await res.json();
+                isAuthenticated = !!st.email;
+                currentUserStatus = st.status || 'guest';
+                currentUserEmail = st.email || '';
+
+                if (currentUserStatus === 'admin') {
+                    document.body.classList.add('role-admin');
+                } else {
+                    document.body.classList.remove('role-admin');
+                }
+
+                const limitInfo = document.getElementById('sidebar-limit-info');
+                if (limitInfo) {
+                    if (currentUserStatus === 'vip' || currentUserStatus === 'admin') {
+                        limitInfo.textContent = 'Безлимитный доступ';
+                    } else {
+                        const bonusText = st.bonus_requests ? ` (+${st.bonus_requests} бонус)` : '';
+                        limitInfo.textContent = `Сегодня: ${st.requests_used || 0} / ${st.daily_limit || 50}${bonusText}`;
+                    }
+                }
+
+                const userUnread = Number(st.unread_for_user || 0);
+                const circleDot = document.getElementById('ticket-circle-red-dot');
+                const tfwBadge = document.getElementById('tfw-unread-badge');
+                if (circleDot) {
+                    circleDot.textContent = userUnread > 0 ? String(userUnread) : '';
+                    circleDot.classList.toggle('visible', userUnread > 0);
+                }
+                if (tfwBadge) {
+                    tfwBadge.textContent = String(userUnread);
+                    tfwBadge.classList.toggle('visible', userUnread > 0);
+                }
+
+                const adminUnread = Number(st.unread_for_admin || 0);
+                const adminDot = document.getElementById('admin-btn-red-dot');
+                const adminTabBadge = document.getElementById('admin-tab-ticket-badge');
+                if (adminDot) adminDot.classList.toggle('visible', adminUnread > 0);
+                if (adminTabBadge) {
+                    adminTabBadge.textContent = String(adminUnread);
+                    adminTabBadge.classList.toggle('visible', adminUnread > 0);
+                }
+            } catch (e) {}
+        }
+
+        async function initApp() {
+            selectModelVersion(selectedModelVersion);
+            await refreshStatusOnly();
+
+            let loadedFromServer = false;
+            if (isAuthenticated) {
+                try {
+                    const res = await fetch('/api/chats');
+                    const data = await res.json();
+                    if (data.authenticated && Array.isArray(data.chats) && data.chats.length > 0) {
+                        chats = data.chats;
+                        loadedFromServer = true;
+                    }
+                } catch (e) {}
             }
 
-            const currentFile = selectedFile;
-            const currentFileBase64 = selectedFileBase64;
+            if (!loadedFromServer) {
+                try {
+                    const raw = localStorage.getItem(STORAGE_CHATS_KEY);
+                    if (raw) {
+                        const parsed = JSON.parse(raw);
+                        if (Array.isArray(parsed) && parsed.length > 0) chats = parsed;
+                    }
+                } catch (e) {}
+            }
 
-            activeChat.messages.push({
-                role: 'user',
-                text: text,
-                file_name: currentFile ? currentFile.name : null,
-                file_data: currentFileBase64
-            });
-            saveState();
+            if (!Array.isArray(chats) || chats.length === 0) {
+                chats = [{ id: String(Date.now()), name: 'Новый чат', pinned: false, unread: false, messages: [] }];
+            }
 
-            input.value = '';
-            removeSelectedFile();
+            const savedActive = localStorage.getItem(STORAGE_ACTIVE_CHAT_KEY);
+            activeChatId = chats.some(c => c.id === savedActive) ? savedActive : chats[0].id;
 
-            const startTime = performance.now();
-            showLoader(startTime);
-            setGeneratingState(true);
+            renderChats();
+            renderActiveChat();
 
-            activeController = new AbortController();
-            const formData = new FormData();
-            formData.append('prompt', text);
-            formData.append('model_version', selectedModelVersion);
-            formData.append('mode', selectedChatMode);
-            formData.append('chat_id', activeChat.id);
-            formData.append('history_json', JSON.stringify(historySnapshot));
-            if (currentFile) formData.append('file', currentFile);
-
-            fetch('/api/chat', {
-                method: 'POST',
-                body: formData,
-                signal: activeController.signal
-            })
-            .then(async res => {
-                if (!res.ok) {
-                    const errData = await res.json().catch(() => ({ detail: 'Не удалось получить ответ от сервера.' }));
-                    throw new Error(errData.detail || 'Не удалось получить ответ от сервера.');
-                }
-                return res.json();
-            })
-            .then(data => {
-                const elapsedSec = (performance.now() - startTime) / 1000;
-                removeLoader();
-                setGeneratingState(false);
-                activeController = null;
-                streamBotResponse(activeChat, data.response, elapsedSec, false);
-                checkUserStatusRealtime();
-            })
-            .catch(err => {
-                const elapsedSec = (performance.now() - startTime) / 1000;
-                removeLoader();
-                setGeneratingState(false);
-                if (err.name === 'AbortError') {
-                    streamBotResponse(activeChat, 'Генерация остановлена.', elapsedSec, true);
-                    return;
-                }
-                activeController = null;
-                streamBotResponse(activeChat, `**Подсказка:** ${err.message}`, elapsedSec, true);
-            });
+            setInterval(() => {
+                refreshStatusOnly();
+            }, 30000);
         }
 
-        function showLoader(startTime) {
-            removeLoader();
-            const container = document.getElementById('chat-container');
-            const loaderRow = document.createElement('div');
-            loaderRow.className = 'msg-row bot-row';
-            loaderRow.id = 'active-loader';
-            loaderRow.innerHTML = `
-                <div class="loader-box">
-                    <div class="spinner"></div>
-                    <span id="loader-timer-text">Думаю... 0.0 сек</span>
-                </div>
-            `;
-            container.appendChild(loaderRow);
-            container.scrollTop = container.scrollHeight;
+        document.addEventListener('click', () => {
+            closeChatPopover();
+            closeModelPopover();
+        });
 
-            loaderTimerInterval = setInterval(() => {
-                const el = document.getElementById('loader-timer-text');
-                if (!el) return;
-                const sec = ((performance.now() - startTime) / 1000).toFixed(1);
-                el.textContent = `Думаю... ${sec} сек`;
-            }, 100);
-        }
-
-        function removeLoader() {
-            if (loaderTimerInterval) { clearInterval(loaderTimerInterval); loaderTimerInterval = null; }
-            document.getElementById('active-loader')?.remove();
-        }
-
-        function escapeHtml(str) {
-            if (!str) return '';
-            return str
-                .replace(/&/g, "&amp;")
-                .replace(/</g, "&lt;")
-                .replace(/>/g, "&gt;")
-                .replace(/"/g, "&quot;")
-                .replace(/'/g, "&#039;");
-        }
-
-        selectModelVersion(selectedModelVersion);
-        selectChatMode(selectedChatMode);
-        renderChats();
+        window.addEventListener('DOMContentLoaded', initApp);
     </script>
 </body>
-</html>"""
+</html>
