@@ -15,7 +15,7 @@ from psycopg2 import pool
 import httpx
 from fastapi import FastAPI, HTTPException, File, Form, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, StreamingResponse
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from google import genai
@@ -77,7 +77,7 @@ INITIAL_ADMINS = [
 
 FREE_DAILY_LIMIT = 50
 GUEST_DAILY_LIMIT = 10
-MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024  # 8 MiB
+MAX_IMAGE_UPLOAD_BYTES = 8 * 1024 * 1024
 
 TICKET_COOLDOWN_SECONDS = 4
 TICKET_MAX_PER_MINUTE = 6
@@ -414,7 +414,6 @@ def refund_guest_request(reservation):
 
 
 def reserve_free_request(user_email: str):
-    """Atomically reserve a request; returns ('daily', utc_date) or ('bonus', None)."""
     today = _utc_today().isoformat()
     clean_email = user_email.strip().lower()
 
@@ -1890,7 +1889,7 @@ async def chat_endpoint(
     )
 
 
-ADMIN_MODALS_HTML = r"""
+ADMIN_MODALS_HTML = """
     <div id="ticket-detail-modal" onclick="if(event.target.id==='ticket-detail-modal') closeTicketDetail()">
         <div class="admin-box" style="max-width:600px; height:78dvh;" onclick="event.stopPropagation()">
             <div class="admin-header">
@@ -2011,7 +2010,7 @@ ADMIN_MODALS_HTML = r"""
 """
 
 
-HTML_TEMPLATE = r"""<!DOCTYPE html>
+HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
@@ -4334,3 +4333,4 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </script>
 </body>
 </html>
+"""
