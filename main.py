@@ -42,7 +42,7 @@ app.add_middleware(
 app.add_middleware(
     SessionMiddleware,
     secret_key=SESSION_SECRET_KEY,
-    https_only=True,
+    https_only=os.getenv("COOKIE_HTTPS_ONLY", "true").strip().lower() in ("1", "true", "yes"),
     same_site="lax",
     max_age=60 * 60 * 24 * 30,
 )
@@ -58,12 +58,12 @@ if CORS_ALLOWED_ORIGINS:
         allow_origins=CORS_ALLOWED_ORIGINS,
         allow_credentials=True,
         allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "X-CSRF-Token"],
+        allow_headers=["Content-Type", "X-CSRF-Token", "X-Device-Id", "X-Device-Fp"],
     )
 
-DATABASE_URL = os.getenv("DATABASE_URL")
-GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
-GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")
+DATABASE_URL = (os.getenv("DATABASE_URL") or "").strip()
+GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "").strip()
 
 SUPER_ADMIN = os.getenv("SUPER_ADMIN_EMAIL", "").strip().lower()
 if not SUPER_ADMIN:
@@ -133,7 +133,8 @@ MODE_PROMPTS = {
     "translate": "Режим: Перевод. Делай точный, естественный перевод с сохранением смысла, нюансов и стиля оригинала.",
 }
 
-GENERATED_DIR = "./generated_images"
+STORAGE_ROOT = (os.getenv("STORAGE_DIR") or os.getenv("GENERATED_DIR") or "./generated_images").strip()
+GENERATED_DIR = os.path.join(STORAGE_ROOT, "images") if os.path.basename(STORAGE_ROOT) != "images" else STORAGE_ROOT
 os.makedirs(GENERATED_DIR, exist_ok=True)
 TOUCH_BG_PATH = os.path.join(GENERATED_DIR, "touch_bg_332bb862f5c87aba62c47dffcf4979b0.jpg")
 
@@ -161,8 +162,7 @@ db_pool: Optional[pool.ThreadedConnectionPool] = None
 def init_pool():
     global db_pool
     if not DATABASE_URL:
-        print("ВНИМАНИЕ: DATABASE_URL не задана!")
-        return
+        raise RuntimeError("DATABASE_URL must be configured in the environment.")
     if db_pool is None:
         db_pool = pool.ThreadedConnectionPool(
             minconn=1,
@@ -177,7 +177,7 @@ def get_db():
     if db_pool is None:
         init_pool()
     if db_pool is None:
-        raise HTTPException(status_code=500, detail="База данных не подключена.")
+        raise RuntimeError("База данных не подключена.")
     conn = db_pool.getconn()
     try:
         yield conn
@@ -190,155 +190,247 @@ def get_db():
 
 
 def init_db():
-    try:
-        with get_db() as conn:
-            with conn.cursor() as cursor:
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS users (
-                        email TEXT PRIMARY KEY,
-                        status TEXT DEFAULT 'free',
-                        requests_count INTEGER DEFAULT 0,
-                        bonus_requests INTEGER DEFAULT 0,
-                        last_reset_date TEXT DEFAULT '',
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_requests INTEGER DEFAULT 0")
+    init_pool()
+    with get_db() as conn:
+        with conn.cursor() as cursor:
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    email TEXT PRIMARY KEY,
+                    status TEXT DEFAULT 'free',
+                    requests_count INTEGER DEFAULT 0,
+                    bonus_requests INTEGER DEFAULT 0,
+                    last_reset_date TEXT DEFAULT '',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_requests INTEGER DEFAULT 0")
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS user_devices (
-                        id SERIAL PRIMARY KEY,
-                        user_email TEXT NOT NULL,
-                        device_id TEXT NOT NULL,
-                        fingerprint_hash TEXT DEFAULT '',
-                        last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        UNIQUE(user_email, device_id)
-                    )
-                """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS user_devices (
+                    id SERIAL PRIMARY KEY,
+                    user_email TEXT NOT NULL,
+                    device_id TEXT NOT NULL,
+                    fingerprint_hash TEXT DEFAULT '',
+                    last_seen TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    UNIQUE(user_email, device_id)
+                )
+            """)
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS chats (
-                        id TEXT PRIMARY KEY,
-                        user_email TEXT NOT NULL,
-                        name TEXT NOT NULL,
-                        pinned BOOLEAN DEFAULT FALSE,
-                        unread BOOLEAN DEFAULT FALSE,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                cursor.execute("ALTER TABLE chats ADD COLUMN IF NOT EXISTS pinned BOOLEAN DEFAULT FALSE")
-                cursor.execute("ALTER TABLE chats ADD COLUMN IF NOT EXISTS unread BOOLEAN DEFAULT FALSE")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS chats (
+                    id TEXT PRIMARY KEY,
+                    user_email TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    pinned BOOLEAN DEFAULT FALSE,
+                    unread BOOLEAN DEFAULT FALSE,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("ALTER TABLE chats ADD COLUMN IF NOT EXISTS pinned BOOLEAN DEFAULT FALSE")
+            cursor.execute("ALTER TABLE chats ADD COLUMN IF NOT EXISTS unread BOOLEAN DEFAULT FALSE")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_chats_user_updated ON chats (user_email, pinned DESC, updated_at DESC)")
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS chat_messages (
-                        id SERIAL PRIMARY KEY,
-                        chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
-                        role TEXT NOT NULL,
-                        text TEXT DEFAULT '',
-                        file_name TEXT,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS chat_messages (
+                    id SERIAL PRIMARY KEY,
+                    chat_id TEXT REFERENCES chats(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL,
+                    text TEXT DEFAULT '',
+                    file_name TEXT,
+                    metadata JSONB DEFAULT '{}'::jsonb,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("ALTER TABLE chat_messages ADD COLUMN IF NOT EXISTS metadata JSONB DEFAULT '{}'::jsonb")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_chat_messages_chat_id ON chat_messages (chat_id, id ASC)")
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS tickets (
-                        id SERIAL PRIMARY KEY,
-                        user_email TEXT NOT NULL,
-                        category TEXT DEFAULT 'Общий вопрос',
-                        message TEXT DEFAULT '',
-                        status TEXT DEFAULT 'open',
-                        unread_for_admin INTEGER DEFAULT 1,
-                        unread_for_user INTEGER DEFAULT 0,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                        updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
-                cursor.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'Общий вопрос'")
-                cursor.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS unread_for_admin INTEGER DEFAULT 1")
-                cursor.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS unread_for_user INTEGER DEFAULT 0")
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS tickets (
+                    id SERIAL PRIMARY KEY,
+                    user_email TEXT NOT NULL,
+                    category TEXT DEFAULT 'Общий вопрос',
+                    message TEXT DEFAULT '',
+                    status TEXT DEFAULT 'open',
+                    unread_for_admin INTEGER DEFAULT 1,
+                    unread_for_user INTEGER DEFAULT 0,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            cursor.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS category TEXT DEFAULT 'Общий вопрос'")
+            cursor.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS unread_for_admin INTEGER DEFAULT 1")
+            cursor.execute("ALTER TABLE tickets ADD COLUMN IF NOT EXISTS unread_for_user INTEGER DEFAULT 0")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_tickets_status_created ON tickets (status, created_at ASC)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_tickets_user_id ON tickets (user_email, id DESC)")
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS ticket_messages (
-                        id SERIAL PRIMARY KEY,
-                        ticket_id INTEGER REFERENCES tickets(id) ON DELETE CASCADE,
-                        sender TEXT NOT NULL,
-                        sender_role TEXT NOT NULL,
-                        message TEXT NOT NULL,
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS ticket_messages (
+                    id SERIAL PRIMARY KEY,
+                    ticket_id INTEGER REFERENCES tickets(id) ON DELETE CASCADE,
+                    sender TEXT NOT NULL,
+                    sender_role TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS admin_logs (
-                        id SERIAL PRIMARY KEY,
-                        admin_email TEXT NOT NULL,
-                        action TEXT NOT NULL,
-                        target TEXT DEFAULT '',
-                        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-                    )
-                """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS admin_logs (
+                    id SERIAL PRIMARY KEY,
+                    admin_email TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    target TEXT DEFAULT '',
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS api_rate_limit_windows (
-                        identifier_hash TEXT NOT NULL,
-                        window_start TIMESTAMPTZ NOT NULL,
-                        request_count INTEGER NOT NULL DEFAULT 0,
-                        PRIMARY KEY (identifier_hash, window_start)
-                    )
-                """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS api_rate_limit_windows (
+                    identifier_hash TEXT NOT NULL,
+                    window_start TIMESTAMPTZ NOT NULL,
+                    request_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (identifier_hash, window_start)
+                )
+            """)
 
-                cursor.execute("""
-                    CREATE TABLE IF NOT EXISTS guest_request_usage (
-                        guest_hash TEXT NOT NULL,
-                        usage_date DATE NOT NULL,
-                        request_count INTEGER NOT NULL DEFAULT 0,
-                        PRIMARY KEY (guest_hash, usage_date)
-                    )
-                """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS guest_request_usage (
+                    guest_hash TEXT NOT NULL,
+                    usage_date DATE NOT NULL,
+                    request_count INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (guest_hash, usage_date)
+                )
+            """)
 
+            cursor.execute("""
+                INSERT INTO users (email, status)
+                VALUES (%s, 'admin')
+                ON CONFLICT (email) DO UPDATE SET status = 'admin'
+            """, (SUPER_ADMIN,))
+
+            for adm in INITIAL_ADMINS:
                 cursor.execute("""
                     INSERT INTO users (email, status)
                     VALUES (%s, 'admin')
-                    ON CONFLICT (email) DO UPDATE SET status = 'admin'
-                """, (SUPER_ADMIN,))
-
-                for adm in INITIAL_ADMINS:
-                    cursor.execute("""
-                        INSERT INTO users (email, status)
-                        VALUES (%s, 'admin')
-                        ON CONFLICT (email) DO NOTHING
-                    """, (adm.lower(),))
-    except Exception as e:
-        print(f"Ошибка инициализации БД: {e}")
+                    ON CONFLICT (email) DO NOTHING
+                """, (adm.lower(),))
 
 
-init_pool()
 init_db()
 
 ticket_spam_cache: Dict[str, dict] = {}
-ACTIVE_STREAMS: Dict[str, threading.Event] = {}
+
+
+class ActiveStreamEntry:
+    def __init__(self, stream_id: str, owner_key: str):
+        self.stream_id = stream_id
+        self.owner_key = owner_key
+        self.cancel_event = threading.Event()
+        self.http_clients: List[httpx.Client] = []
+        self.lock = threading.Lock()
+
+    def register_http_client(self, client: httpx.Client):
+        with self.lock:
+            self.http_clients.append(client)
+
+    def unregister_http_client(self, client: httpx.Client):
+        with self.lock:
+            if client in self.http_clients:
+                self.http_clients.remove(client)
+
+    def cancel(self):
+        self.cancel_event.set()
+        with self.lock:
+            clients_copy = list(self.http_clients)
+        for hc in clients_copy:
+            try:
+                hc.close()
+            except Exception:
+                pass
+
+
+ACTIVE_STREAMS: Dict[str, ActiveStreamEntry] = {}
 ACTIVE_STREAMS_LOCK = threading.Lock()
 
 
-def register_stream(stream_id: str) -> threading.Event:
-    ev = threading.Event()
-    with ACTIVE_STREAMS_LOCK:
-        ACTIVE_STREAMS[stream_id] = ev
-    return ev
+def _owner_key_for_request(request: Request) -> str:
+    user_email = (request.session.get("user_email") or "").strip().lower()
+    if user_email:
+        return f"user:{user_email}"
+    guest_id = request.session.get("guest_id")
+    if not guest_id:
+        guest_id = secrets.token_urlsafe(32)
+        request.session["guest_id"] = guest_id
+    return f"guest:{hashlib.sha256(guest_id.encode('utf-8')).hexdigest()}"
 
 
-def stop_stream(stream_id: str) -> bool:
+def ensure_csrf_token(request: Request) -> str:
+    token = request.session.get("csrf_token")
+    if not token or len(token) < 24:
+        token = secrets.token_urlsafe(32)
+        request.session["csrf_token"] = token
+    return token
+
+
+def verify_csrf_and_origin(request: Request):
+    if request.method in ("GET", "HEAD", "OPTIONS"):
+        return
+
+    expected_token = request.session.get("csrf_token") or ""
+    provided_token = (request.headers.get("X-CSRF-Token") or "").strip()
+    if not expected_token or not provided_token or not secrets.compare_digest(expected_token, provided_token):
+        raise HTTPException(status_code=403, detail="Недействительный или отсутствующий CSRF-токен.")
+
+    origin = (request.headers.get("origin") or "").strip()
+    referer = (request.headers.get("referer") or "").strip()
+    candidate = origin or referer
+    if candidate:
+        parsed = urllib.parse.urlparse(candidate)
+        req_host = (request.headers.get("host") or request.url.netloc or "").lower()
+        cand_host = (parsed.netloc or "").lower()
+        allowed_hosts = {req_host}
+        for o in CORS_ALLOWED_ORIGINS:
+            oh = urllib.parse.urlparse(o).netloc.lower()
+            if oh:
+                allowed_hosts.add(oh)
+        if cand_host and cand_host not in allowed_hosts:
+            raise HTTPException(status_code=403, detail="Запрос отклонён проверкой Origin/Referer.")
+
+
+@app.middleware("http")
+async def csrf_and_header_middleware(request: Request, call_next):
+    csrf_token = ensure_csrf_token(request)
+    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
+        verify_csrf_and_origin(request)
+    response = await call_next(request)
+    response.headers["X-CSRF-Token"] = csrf_token
+    return response
+
+
+def register_stream(owner_key: str) -> ActiveStreamEntry:
+    stream_id = f"srv_{secrets.token_urlsafe(16)}"
+    entry = ActiveStreamEntry(stream_id=stream_id, owner_key=owner_key)
     with ACTIVE_STREAMS_LOCK:
-        ev = ACTIVE_STREAMS.get(stream_id)
-        if ev:
-            ev.set()
-            return True
-    return False
+        ACTIVE_STREAMS[stream_id] = entry
+    return entry
+
+
+def stop_stream_for_owner(stream_id: str, owner_key: str) -> bool:
+    with ACTIVE_STREAMS_LOCK:
+        entry = ACTIVE_STREAMS.get(stream_id)
+        if not entry:
+            return False
+        if entry.owner_key != owner_key:
+            raise HTTPException(status_code=403, detail="Нельзя остановить чужой поток генерации.")
+    entry.cancel()
+    return True
 
 
 def unregister_stream(stream_id: str):
     with ACTIVE_STREAMS_LOCK:
-        ACTIVE_STREAMS.pop(stream_id, None)
+        entry = ACTIVE_STREAMS.pop(stream_id, None)
+    if entry:
+        entry.cancel()
 
 
 def log_admin_action(cursor, admin_email: str, action: str, target: str = ""):
@@ -394,13 +486,13 @@ def reserve_guest_request(request: Request):
             status_code=403,
             detail=f"Лимит для гостей ({GUEST_DAILY_LIMIT} запросов) закончился. Войдите через Google.",
         )
-    return guest_hash, today
+    return ("guest", guest_hash, today)
 
 
 def refund_guest_request(reservation):
     if not reservation:
         return
-    guest_hash, usage_date = reservation
+    _, guest_hash, usage_date = reservation
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
@@ -438,7 +530,7 @@ def reserve_free_request(user_email: str):
                 (today, today, clean_email, today, FREE_DAILY_LIMIT),
             )
             if cursor.fetchone() is not None:
-                return ("daily", today)
+                return ("free_daily", clean_email, today)
 
             cursor.execute(
                 """
@@ -451,20 +543,19 @@ def reserve_free_request(user_email: str):
                 (clean_email,),
             )
             if cursor.fetchone() is not None:
-                return ("bonus", None)
+                return ("free_bonus", clean_email, None)
 
     raise HTTPException(status_code=403, detail="Суточный лимит (50 запросов) исчерпан.")
 
 
-def refund_free_request(user_email: str, reservation):
+def refund_free_request(reservation):
     if not reservation:
         return
-    kind, reservation_date = reservation
-    clean_email = user_email.strip().lower()
+    kind, clean_email, reservation_date = reservation
 
     with get_db() as conn:
         with conn.cursor() as cursor:
-            if kind == "daily":
+            if kind == "free_daily":
                 cursor.execute(
                     """
                     UPDATE users
@@ -473,7 +564,7 @@ def refund_free_request(user_email: str, reservation):
                     """,
                     (clean_email, reservation_date),
                 )
-            elif kind == "bonus":
+            elif kind == "free_bonus":
                 cursor.execute(
                     """
                     UPDATE users
@@ -482,6 +573,19 @@ def refund_free_request(user_email: str, reservation):
                     """,
                     (clean_email,),
                 )
+
+
+def settle_quota(reservation, keep_charged: bool):
+    """Идемпотентно завершает учёт квоты: при keep_charged=False возвращает запрос."""
+    if not reservation:
+        return
+    kind = reservation[0]
+    if keep_charged:
+        return
+    if kind == "guest":
+        refund_guest_request(reservation)
+    elif kind in ("free_daily", "free_bonus"):
+        refund_free_request(reservation)
 
 
 def check_rate_limit(identifier: str, max_per_minute: int = 25):
@@ -812,7 +916,7 @@ def _friendly_error_message(raw_err: str, model_version: str) -> str:
     return "Нейросеть временно не смогла ответить. Попробуйте повторить запрос."
 
 
-def generate_image_response(raw_prompt: str, api_keys: List[str], model_version: str) -> str:
+def generate_image_response(raw_prompt: str, api_keys: List[str], model_version: str, stream_entry: Optional[ActiveStreamEntry] = None) -> str:
     clean_prompt = raw_prompt.strip()
     for prefix in [
         "Сгенерируй картинку:", "сгенерируй картинку:", "Сгенерируй картинку", "сгенерируй картинку",
@@ -832,7 +936,7 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
     m_name = model_entry["id"]
 
     english_prompt = clean_prompt
-    if api_keys:
+    if api_keys and not (stream_entry and stream_entry.cancel_event.is_set()):
         try:
             client = genai.Client(api_key=api_keys[0])
             expand_instruction = (
@@ -854,8 +958,10 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
     filepath = os.path.join(GENERATED_DIR, filename)
 
     generated_via_imagen = False
-    if api_keys:
+    if api_keys and not (stream_entry and stream_entry.cancel_event.is_set()):
         for key in api_keys:
+            if stream_entry and stream_entry.cancel_event.is_set():
+                break
             try:
                 client = genai.Client(api_key=key)
                 img_resp = client.models.generate_images(
@@ -871,16 +977,22 @@ def generate_image_response(raw_prompt: str, api_keys: List[str], model_version:
             except Exception:
                 continue
 
-    if not generated_via_imagen:
+    if not generated_via_imagen and not (stream_entry and stream_entry.cancel_event.is_set()):
         try:
             encoded = urllib.parse.quote(english_prompt)
             seed = int(time.time() * 1000) % 1000000
             fallback_url = f"https://image.pollinations.ai/prompt/{encoded}?width=1024&height=1024&model=flux&nologo=true&enhance=true&seed={seed}"
             with httpx.Client(timeout=30.0) as http_client:
-                r = http_client.get(fallback_url)
-                if r.status_code == 200:
-                    with open(filepath, "wb") as f:
-                        f.write(r.content)
+                if stream_entry:
+                    stream_entry.register_http_client(http_client)
+                try:
+                    r = http_client.get(fallback_url)
+                    if r.status_code == 200:
+                        with open(filepath, "wb") as f:
+                            f.write(r.content)
+                finally:
+                    if stream_entry:
+                        stream_entry.unregister_http_client(http_client)
         except Exception:
             return f"Не удалось сгенерировать изображение по запросу «{clean_prompt}»."
 
@@ -906,6 +1018,7 @@ def get_generated_image(filename: str):
 
 @app.get("/", response_class=HTMLResponse)
 def index(request: Request):
+    ensure_csrf_token(request)
     user_email = request.session.get("user_email")
     status = get_user_status(user_email, request)
     touch_bg_css = _load_touch_bg_css_value()
@@ -1035,6 +1148,7 @@ async def auth_google_callback(
         raise HTTPException(status_code=403, detail="Доступ заблокирован.")
 
     request.session["user_email"] = user_email
+    ensure_csrf_token(request)
     return RedirectResponse(url=str(request.base_url), status_code=303)
 
 
@@ -1046,6 +1160,7 @@ def logout(request: Request):
 
 @app.get("/api/status-check")
 def status_check(request: Request):
+    csrf_token = ensure_csrf_token(request)
     user_email = request.session.get("user_email")
     status = get_user_status(user_email, request)
     is_super_admin = bool(user_email and user_email.lower() == SUPER_ADMIN)
@@ -1089,6 +1204,7 @@ def status_check(request: Request):
         "bonus_requests": bonus_requests,
         "unread_for_user": unread_for_user,
         "unread_for_admin": unread_for_admin,
+        "csrf_token": csrf_token,
     }
 
 
@@ -1109,10 +1225,23 @@ def get_user_chats(request: Request):
             result = []
             for cid, cname, pinned, unread in chat_rows:
                 cursor.execute(
-                    "SELECT role, text, file_name FROM chat_messages WHERE chat_id = %s ORDER BY id ASC LIMIT 80",
+                    "SELECT role, text, file_name, metadata FROM chat_messages WHERE chat_id = %s ORDER BY id ASC LIMIT 80",
                     (cid,),
                 )
-                msgs = [{"role": m[0], "text": m[1], "file_name": m[2]} for m in cursor.fetchall()]
+                msgs = []
+                for m in cursor.fetchall():
+                    meta_val = m[3]
+                    if isinstance(meta_val, str):
+                        try:
+                            meta_val = json.loads(meta_val)
+                        except Exception:
+                            meta_val = {}
+                    msgs.append({
+                        "role": m[0],
+                        "text": m[1],
+                        "file_name": m[2],
+                        "meta": meta_val if isinstance(meta_val, dict) and meta_val else None,
+                    })
                 clean_name = "Новый чат" if (cname or "").startswith(("Новый диалог", "Новый чат")) else (cname or "Новый чат")
                 result.append({
                     "id": cid,
@@ -1639,7 +1768,8 @@ async def stop_chat_stream(request: Request):
     stream_id = str(body.get("stream_id") or "").strip()
     if not stream_id:
         return {"stopped": False}
-    stopped = stop_stream(stream_id)
+    owner_key = _owner_key_for_request(request)
+    stopped = stop_stream_for_owner(stream_id, owner_key)
     return {"stopped": stopped}
 
 
@@ -1655,13 +1785,11 @@ async def chat_endpoint(
     mode: str = Form("general"),
     chat_id: str = Form(""),
     history_json: str = Form("[]"),
-    stream_id: str = Form(""),
     file: Optional[UploadFile] = File(None),
 ):
-    guest_reservation = None
-    free_reservation = None
-    clean_email = ""
-    active_stream_id = (stream_id or secrets.token_urlsafe(12)).strip()
+    reservation = None
+    quota_settled = False
+    owner_key = _owner_key_for_request(request)
 
     user_email = request.session.get("user_email")
     clean_email = (user_email or "").lower().strip()
@@ -1683,11 +1811,11 @@ async def chat_endpoint(
     if not user_email:
         if file:
             raise HTTPException(status_code=403, detail="Загрузка фото доступна на тарифе VIP.")
-        guest_reservation = reserve_guest_request(request)
+        reservation = reserve_guest_request(request)
     elif status == "free":
         if file:
             raise HTTPException(status_code=403, detail="Анализ фото доступен на тарифе VIP.")
-        free_reservation = reserve_free_request(clean_email)
+        reservation = reserve_free_request(clean_email)
 
     file_bytes = None
     mime_type = None
@@ -1709,10 +1837,8 @@ async def chat_endpoint(
             raw_name = (file.filename or "image").replace("\\", "/")
             file_name = os.path.basename(raw_name)[:120] or "image"
     except Exception:
-        if guest_reservation:
-            refund_guest_request(guest_reservation)
-        if free_reservation:
-            refund_free_request(clean_email, free_reservation)
+        settle_quota(reservation, keep_charged=False)
+        quota_settled = True
         raise
 
     try:
@@ -1724,10 +1850,15 @@ async def chat_endpoint(
     model_entry = MODEL_CATALOG.get(model_version) or next(iter(MODEL_CATALOG.values()))
     model_id = model_entry["id"]
     model_label = model_entry["label"]
-    cancel_event = register_stream(active_stream_id)
+    stream_entry = register_stream(owner_key)
+
+    def commit_quota_once(keep: bool):
+        nonlocal quota_settled
+        if not quota_settled:
+            settle_quota(reservation, keep_charged=keep)
+            quota_settled = True
 
     def event_generator():
-        nonlocal guest_reservation, free_reservation
         full_text_parts: List[str] = []
         search_used = False
         sources: List[dict] = []
@@ -1738,7 +1869,7 @@ async def chat_endpoint(
         try:
             yield _sse_event({
                 "type": "meta",
-                "stream_id": active_stream_id,
+                "stream_id": stream_entry.stream_id,
                 "model_id": used_model_id,
                 "model_label": used_model_label,
             })
@@ -1749,10 +1880,11 @@ async def chat_endpoint(
             )) or lowered.endswith(("нарисуй", "нарисуй картинку", "нарисуй фото"))
 
             if is_image_req:
-                img_answer = generate_image_response(prompt, api_keys, model_version)
-                full_text_parts.append(img_answer)
-                yield _sse_event({"type": "chunk", "text": img_answer})
-                stream_succeeded = True
+                img_answer = generate_image_response(prompt, api_keys, model_version, stream_entry=stream_entry)
+                if not stream_entry.cancel_event.is_set():
+                    full_text_parts.append(img_answer)
+                    yield _sse_event({"type": "chunk", "text": img_answer})
+                    stream_succeeded = True
             else:
                 if not api_keys:
                     raise RuntimeError("На сервере не настроен API-ключ Gemini.")
@@ -1768,8 +1900,9 @@ async def chat_endpoint(
                 last_err = ""
 
                 for api_key in api_keys:
-                    if cancel_event.is_set():
+                    if stream_entry.cancel_event.is_set():
                         break
+                    sent_for_this_key = False
                     try:
                         client = genai.Client(api_key=api_key)
                         cfg = types.GenerateContentConfig(
@@ -1783,10 +1916,16 @@ async def chat_endpoint(
                             config=cfg,
                         )
                         for ch in chunk_stream:
-                            if cancel_event.is_set():
+                            if stream_entry.cancel_event.is_set():
                                 break
                             ch_text = _extract_text(ch)
                             if ch_text:
+                                if not sent_for_this_key and full_text_parts:
+                                    full_text_parts.clear()
+                                    sources.clear()
+                                    search_used = False
+                                    yield _sse_event({"type": "reset"})
+                                sent_for_this_key = True
                                 full_text_parts.append(ch_text)
                                 yield _sse_event({"type": "chunk", "text": ch_text})
                             c_search, c_sources = _extract_grounding_sources(ch)
@@ -1799,32 +1938,42 @@ async def chat_endpoint(
                                         existing_urls.add(s["url"])
                                         sources.append(s)
 
-                        if not cancel_event.is_set() and "".join(full_text_parts).strip():
+                        if not stream_entry.cancel_event.is_set() and "".join(full_text_parts).strip():
                             stream_succeeded = True
                             break
                     except Exception as exc:
                         last_err = str(exc)
-                        full_text_parts.clear()
-                        sources.clear()
-                        search_used = False
+                        if sent_for_this_key:
+                            full_text_parts.clear()
+                            sources.clear()
+                            search_used = False
+                            yield _sse_event({"type": "reset"})
                         continue
 
-                if not stream_succeeded and not cancel_event.is_set():
+                if not stream_succeeded and not stream_entry.cancel_event.is_set():
                     raise RuntimeError(_friendly_error_message(last_err, model_version))
 
-            if cancel_event.is_set():
-                if guest_reservation:
-                    refund_guest_request(guest_reservation)
-                    guest_reservation = None
-                if free_reservation:
-                    refund_free_request(clean_email, free_reservation)
-                    free_reservation = None
+            if stream_entry.cancel_event.is_set():
+                commit_quota_once(keep=False)
                 yield _sse_event({"type": "aborted", "text": "Генерация остановлена."})
                 return
 
             final_answer = "".join(full_text_parts).strip()
+            if not final_answer:
+                commit_quota_once(keep=False)
+                yield _sse_event({"type": "aborted", "text": "Ответ не получен."})
+                return
 
-            if user_email and chat_id and final_answer:
+            commit_quota_once(keep=True)
+
+            meta_payload = {
+                "model_id": used_model_id,
+                "model_label": used_model_label,
+                "search_used": search_used,
+                "sources": sources,
+            }
+
+            if user_email and chat_id:
                 chat_title = extract_first_sentence_title(prompt, has_file=bool(file_name))
                 with get_db() as conn:
                     with conn.cursor() as cursor:
@@ -1846,12 +1995,12 @@ async def chat_endpoint(
                         if cursor.fetchone() is None:
                             raise HTTPException(status_code=404, detail="Чат не найден.")
                         cursor.execute(
-                            "INSERT INTO chat_messages (chat_id, role, text, file_name) VALUES (%s, 'user', %s, %s)",
-                            (chat_id, prompt, file_name),
+                            "INSERT INTO chat_messages (chat_id, role, text, file_name, metadata) VALUES (%s, 'user', %s, %s, %s::jsonb)",
+                            (chat_id, prompt, file_name, json.dumps({"file_name": file_name} if file_name else {}, ensure_ascii=False)),
                         )
                         cursor.execute(
-                            "INSERT INTO chat_messages (chat_id, role, text) VALUES (%s, 'bot', %s)",
-                            (chat_id, final_answer),
+                            "INSERT INTO chat_messages (chat_id, role, text, metadata) VALUES (%s, 'bot', %s, %s::jsonb)",
+                            (chat_id, final_answer, json.dumps(meta_payload, ensure_ascii=False)),
                         )
 
             yield _sse_event({
@@ -1863,20 +2012,21 @@ async def chat_endpoint(
                 "sources": sources,
             })
 
+        except GeneratorExit:
+            if not stream_succeeded:
+                commit_quota_once(keep=False)
+            raise
         except Exception as exc:
-            if guest_reservation:
-                refund_guest_request(guest_reservation)
-                guest_reservation = None
-            if free_reservation:
-                refund_free_request(clean_email, free_reservation)
-                free_reservation = None
+            commit_quota_once(keep=False)
             traceback.print_exc()
             yield _sse_event({
                 "type": "error",
                 "detail": str(exc) or "Сервис временно не отвечает. Попробуйте позже.",
             })
         finally:
-            unregister_stream(active_stream_id)
+            if not stream_succeeded:
+                commit_quota_once(keep=False)
+            unregister_stream(stream_entry.stream_id)
 
     return StreamingResponse(
         event_generator(),
@@ -2832,6 +2982,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let isGenerating = false;
         let abortController = null;
         let activeStreamId = null;
+        let csrfToken = '';
         let popoverTargetChatId = null;
         let isAuthenticated = false;
         let currentUserStatus = 'guest';
@@ -2849,6 +3000,29 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let recognition = null;
         let isRecording = false;
         let lastSpokenText = '';
+
+        function applyCsrfHeader(headers = {}) {
+            const h = { ...headers };
+            if (csrfToken) h['X-CSRF-Token'] = csrfToken;
+            return h;
+        }
+
+        function syncCsrfFromResponse(res) {
+            if (!res || !res.headers) return;
+            const hdr = res.headers.get('X-CSRF-Token');
+            if (hdr) csrfToken = hdr;
+        }
+
+        async function apiFetch(url, options = {}) {
+            const opts = { ...options };
+            const method = (opts.method || 'GET').toUpperCase();
+            if (method !== 'GET' && method !== 'HEAD') {
+                opts.headers = applyCsrfHeader(opts.headers || {});
+            }
+            const res = await fetch(url, opts);
+            syncCsrfFromResponse(res);
+            return res;
+        }
 
         function showToast(msg) {
             const box = document.getElementById('toast-container');
@@ -3144,7 +3318,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             renderChats();
             renderActiveChat();
             if (isAuthenticated) {
-                fetch('/api/chats/create', {
+                apiFetch('/api/chats/create', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ id: newId, name: 'Новый чат', pinned: false }),
@@ -3162,7 +3336,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (ch && ch.unread) {
                 ch.unread = false;
                 if (isAuthenticated) {
-                    fetch(`/api/chats/${encodeURIComponent(id)}/meta`, {
+                    apiFetch(`/api/chats/${encodeURIComponent(id)}/meta`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ unread: false }),
@@ -3280,7 +3454,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             saveLocalChats();
             renderChats();
             if (isAuthenticated) {
-                fetch(`/api/chats/${encodeURIComponent(ch.id)}/pin`, {
+                apiFetch(`/api/chats/${encodeURIComponent(ch.id)}/pin`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ pinned: ch.pinned }),
@@ -3301,7 +3475,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 document.getElementById('current-chat-title').textContent = ch.name;
             }
             if (isAuthenticated) {
-                fetch(`/api/chats/${encodeURIComponent(ch.id)}/meta`, {
+                apiFetch(`/api/chats/${encodeURIComponent(ch.id)}/meta`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ name: ch.name }),
@@ -3317,7 +3491,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             saveLocalChats();
             renderChats();
             if (isAuthenticated) {
-                fetch(`/api/chats/${encodeURIComponent(ch.id)}/meta`, {
+                apiFetch(`/api/chats/${encodeURIComponent(ch.id)}/meta`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ unread: ch.unread }),
@@ -3337,7 +3511,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             renderChats();
             if (ch.id === activeChatId) renderActiveChat();
             if (isAuthenticated) {
-                fetch(`/api/chats/${encodeURIComponent(ch.id)}/clear`, { method: 'POST' }).catch(() => {});
+                apiFetch(`/api/chats/${encodeURIComponent(ch.id)}/clear`, { method: 'POST' }).catch(() => {});
             }
         }
 
@@ -3351,7 +3525,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             renderChats();
             renderActiveChat();
             if (isAuthenticated) {
-                fetch(`/api/chats/${encodeURIComponent(targetId)}`, { method: 'DELETE' }).catch(() => {});
+                apiFetch(`/api/chats/${encodeURIComponent(targetId)}`, { method: 'DELETE' }).catch(() => {});
             }
         }
 
@@ -3571,7 +3745,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         function handleActionClick() {
             if (isGenerating) {
                 if (activeStreamId) {
-                    fetch('/api/chat/stop', {
+                    apiFetch('/api/chat/stop', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ stream_id: activeStreamId }),
@@ -3587,6 +3761,8 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const inp = document.getElementById('prompt-input');
             const promptText = (inp.value || '').trim();
             if (!promptText && !selectedFile) return;
+
+            if (!csrfToken) await refreshStatusOnly();
 
             let ch = getActiveChat();
             if (!ch) {
@@ -3617,7 +3793,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
             isGenerating = true;
             abortController = new AbortController();
-            activeStreamId = `s_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            activeStreamId = null;
             const actionBtn = document.getElementById('action-btn');
             actionBtn.textContent = 'Стоп';
             actionBtn.classList.add('cancel-mode');
@@ -3657,11 +3833,10 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 formData.append('model_version', selectedModelVersion);
                 formData.append('mode', selectedMode);
                 formData.append('chat_id', ch.id);
-                formData.append('stream_id', activeStreamId);
                 formData.append('history_json', JSON.stringify(historySnapshot));
                 if (attachedFile) formData.append('file', attachedFile);
 
-                const res = await fetch('/api/chat', {
+                const res = await apiFetch('/api/chat', {
                     method: 'POST',
                     body: formData,
                     signal: abortController.signal,
@@ -3696,12 +3871,16 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                         const payload = JSON.parse(dataLines.join('\n'));
 
                         if (payload.type === 'meta') {
+                            activeStreamId = payload.stream_id || null;
                             streamMeta = {
                                 model_id: payload.model_id,
                                 model_label: payload.model_label,
                                 search_used: false,
                                 sources: [],
                             };
+                        } else if (payload.type === 'reset') {
+                            streamedText = '';
+                            streamBubble.innerHTML = `<div class="loader-box"><div class="spinner"></div><span>Переключаю ключ и повторяю запрос...</span></div>`;
                         } else if (payload.type === 'chunk') {
                             streamedText += payload.text || '';
                             renderMarkdownInto(streamBubble, streamedText);
@@ -3746,6 +3925,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                     : `Ошибка: ${err.message}`;
                 ch.messages.push({ role: 'bot', text: msg, elapsed, vote: null, meta: streamMeta });
                 saveLocalChats();
+                refreshStatusOnly();
             } finally {
                 clearInterval(timerInterval);
                 const sRow = document.getElementById('active-stream-row');
@@ -3773,7 +3953,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         async function loadMyTickets() {
             if (!isAuthenticated) return;
             try {
-                const res = await fetch('/api/tickets/my');
+                const res = await apiFetch('/api/tickets/my');
                 const data = await res.json();
                 userTickets = data.tickets || [];
                 const sel = document.getElementById('tfw-ticket-select');
@@ -3805,7 +3985,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 renderFloatingTicketThread(isDraftingNewTicket ? null : current);
 
                 if (userTickets.some(t => (t.unread_count || 0) > 0)) {
-                    await fetch('/api/tickets/my/mark-read', { method: 'POST' });
+                    await apiFetch('/api/tickets/my/mark-read', { method: 'POST' });
                     refreshStatusOnly();
                 }
             } catch (e) {}
@@ -3873,13 +4053,13 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             try {
                 let res;
                 if (isDraftingNewTicket || !activeTicketId) {
-                    res = await fetch('/api/tickets/create', {
+                    res = await apiFetch('/api/tickets/create', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ message: msg, category: catSel ? catSel.value : 'Общий вопрос' }),
                     });
                 } else {
-                    res = await fetch(`/api/tickets/${encodeURIComponent(activeTicketId)}/reply`, {
+                    res = await apiFetch(`/api/tickets/${encodeURIComponent(activeTicketId)}/reply`, {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ message: msg }),
@@ -3937,7 +4117,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         async function loadAdminUsers() {
             try {
-                const res = await fetch('/api/admin/users');
+                const res = await apiFetch('/api/admin/users');
                 const data = await res.json();
                 adminUsersCache = data.users || [];
                 renderUsersTable();
@@ -4020,7 +4200,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         async function updateUserStatus(email, newStatus) {
             try {
-                const res = await fetch('/api/admin/update-status', {
+                const res = await apiFetch('/api/admin/update-status', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ email, status: newStatus }),
@@ -4037,7 +4217,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         async function grantBonus(email, bonus) {
             try {
-                const res = await fetch('/api/admin/update-status', {
+                const res = await apiFetch('/api/admin/update-status', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ email, add_bonus: bonus }),
@@ -4072,7 +4252,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         async function loadAdminTickets() {
             try {
-                const res = await fetch(`/api/admin/tickets?sort=${encodeURIComponent(adminQueueSort)}`);
+                const res = await apiFetch(`/api/admin/tickets?sort=${encodeURIComponent(adminQueueSort)}`);
                 const data = await res.json();
                 adminTicketsCache = data.tickets || [];
                 renderAdminTickets();
@@ -4127,7 +4307,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (body) body.textContent = 'Загрузка...';
 
             try {
-                const res = await fetch(`/api/tickets/${encodeURIComponent(ticketId)}`);
+                const res = await apiFetch(`/api/tickets/${encodeURIComponent(ticketId)}`);
                 const data = await res.json();
                 if (!res.ok) throw new Error(data.detail || 'Ошибка загрузки');
 
@@ -4178,7 +4358,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             if (!activeAdminTicketDetailId) return;
             const nextStatus = activeAdminTicketStatus === 'open' ? 'closed' : 'open';
             try {
-                const res = await fetch(`/api/tickets/${encodeURIComponent(activeAdminTicketDetailId)}/reply`, {
+                const res = await apiFetch(`/api/tickets/${encodeURIComponent(activeAdminTicketDetailId)}/reply`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ status: nextStatus }),
@@ -4198,7 +4378,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const msg = (inp.value || '').trim();
             if (!msg) return;
             try {
-                const res = await fetch(`/api/tickets/${encodeURIComponent(activeAdminTicketDetailId)}/reply`, {
+                const res = await apiFetch(`/api/tickets/${encodeURIComponent(activeAdminTicketDetailId)}/reply`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ message: msg }),
@@ -4216,7 +4396,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             const box = document.getElementById('admin-logs-list');
             if (!box) return;
             try {
-                const res = await fetch('/api/admin/logs');
+                const res = await apiFetch('/api/admin/logs');
                 const data = await res.json();
                 box.textContent = '';
                 (data.logs || []).forEach(l => {
@@ -4238,8 +4418,9 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
         async function refreshStatusOnly() {
             try {
-                const res = await fetch('/api/status-check');
+                const res = await apiFetch('/api/status-check');
                 const st = await res.json();
+                if (st.csrf_token) csrfToken = st.csrf_token;
                 isAuthenticated = !!st.email;
                 currentUserStatus = st.status || 'guest';
                 currentUserEmail = st.email || '';
@@ -4290,7 +4471,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
             let loadedFromServer = false;
             if (isAuthenticated) {
                 try {
-                    const res = await fetch('/api/chats');
+                    const res = await apiFetch('/api/chats');
                     const data = await res.json();
                     if (data.authenticated && Array.isArray(data.chats) && data.chats.length > 0) {
                         chats = data.chats;
