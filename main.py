@@ -15,7 +15,7 @@ from psycopg2 import pool
 import httpx
 from fastapi import FastAPI, HTTPException, File, Form, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse, StreamingResponse, JSONResponse
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 from google import genai
@@ -34,18 +34,6 @@ PROXY_TRUSTED_HOSTS = [
 ]
 if "*" in PROXY_TRUSTED_HOSTS:
     raise RuntimeError("PROXY_TRUSTED_HOSTS must not contain '*'.")
-
-app.add_middleware(
-    ProxyHeadersMiddleware,
-    trusted_hosts=PROXY_TRUSTED_HOSTS,
-)
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=SESSION_SECRET_KEY,
-    https_only=os.getenv("COOKIE_HTTPS_ONLY", "true").strip().lower() in ("1", "true", "yes"),
-    same_site="lax",
-    max_age=60 * 60 * 24 * 30,
-)
 
 CORS_ALLOWED_ORIGINS = [
     value.strip().rstrip("/")
@@ -74,6 +62,23 @@ INITIAL_ADMINS = [
     for value in os.getenv("INITIAL_ADMINS", "").split(",")
     if value.strip()
 ]
+
+UNLIMITED_EMAILS = {
+    value.strip().lower()
+    for value in os.getenv("UNLIMITED_EMAILS", "").split(",")
+    if value.strip()
+}
+UNLIMITED_EMAILS.add(SUPER_ADMIN)
+for _adm in INITIAL_ADMINS:
+    UNLIMITED_EMAILS.add(_adm)
+
+
+def is_unlimited_user(email: Optional[str], status: Optional[str] = None) -> bool:
+    clean = (email or "").strip().lower()
+    if clean and clean in UNLIMITED_EMAILS:
+        return True
+    return status in ("admin", "vip")
+
 
 FREE_DAILY_LIMIT = 50
 GUEST_DAILY_LIMIT = 10
@@ -397,14 +402,55 @@ def verify_csrf_and_origin(request: Request):
             raise HTTPException(status_code=403, detail="Запрос отклонён проверкой Origin/Referer.")
 
 
-@app.middleware("http")
-async def csrf_and_header_middleware(request: Request, call_next):
-    csrf_token = ensure_csrf_token(request)
-    if request.method in ("POST", "PUT", "PATCH", "DELETE") and request.url.path.startswith("/api/"):
-        verify_csrf_and_origin(request)
-    response = await call_next(request)
-    response.headers["X-CSRF-Token"] = csrf_token
-    return response
+class CsrfAndHeaderMiddleware:
+    def __init__(self, asgi_app):
+        self.app = asgi_app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request = Request(scope, receive=receive)
+        csrf_token = ensure_csrf_token(request)
+        path = request.url.path
+
+        if request.method in ("POST", "PUT", "PATCH", "DELETE") and path.startswith("/api/"):
+            try:
+                verify_csrf_and_origin(request)
+            except HTTPException as exc:
+                response = JSONResponse(
+                    status_code=exc.status_code,
+                    content={"detail": exc.detail},
+                    headers={"X-CSRF-Token": csrf_token},
+                )
+                await response(scope, receive, send)
+                return
+
+        async def send_with_csrf(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers") or [])
+                headers.append((b"x-csrf-token", csrf_token.encode("latin-1")))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_csrf)
+
+
+# Порядок важен: в Starlette последний добавленный middleware оборачивает предыдущие и выполняется первым.
+# Поэтому SessionMiddleware добавляем ПОСЛЕ CsrfAndHeaderMiddleware, чтобы request.session был готов к моменту вызова CsrfAndHeaderMiddleware.
+app.add_middleware(CsrfAndHeaderMiddleware)
+app.add_middleware(
+    SessionMiddleware,
+    secret_key=SESSION_SECRET_KEY,
+    https_only=os.getenv("COOKIE_HTTPS_ONLY", "true").strip().lower() in ("1", "true", "yes"),
+    same_site="lax",
+    max_age=60 * 60 * 24 * 30,
+)
+app.add_middleware(
+    ProxyHeadersMiddleware,
+    trusted_hosts=PROXY_TRUSTED_HOSTS,
+)
 
 
 def register_stream(owner_key: str) -> ActiveStreamEntry:
@@ -506,9 +552,11 @@ def refund_guest_request(reservation):
 
 
 def reserve_free_request(user_email: str):
-    today = _utc_today().isoformat()
     clean_email = user_email.strip().lower()
+    if is_unlimited_user(clean_email):
+        return None
 
+    today = _utc_today().isoformat()
     with get_db() as conn:
         with conn.cursor() as cursor:
             cursor.execute(
@@ -576,7 +624,6 @@ def refund_free_request(reservation):
 
 
 def settle_quota(reservation, keep_charged: bool):
-    """Идемпотентно завершает учёт квоты: при keep_charged=False возвращает запрос."""
     if not reservation:
         return
     kind = reservation[0]
@@ -622,6 +669,8 @@ def check_rate_limit(identifier: str, max_per_minute: int = 25):
 
 
 def enforce_ticket_antispam(user_email: str, message_text: str):
+    if is_unlimited_user(user_email):
+        return
     check_rate_limit(f"ticket:{user_email}", max_per_minute=TICKET_MAX_PER_MINUTE)
 
     now = time.time()
@@ -697,7 +746,7 @@ def extract_device_signals(request: Request) -> Tuple[str, str]:
 
 def record_and_check_ban(request: Request, user_email: Optional[str]) -> bool:
     clean_email = (user_email or "").lower().strip()
-    if clean_email == SUPER_ADMIN:
+    if clean_email and clean_email in UNLIMITED_EMAILS:
         return False
 
     dev_id, fp_hash = extract_device_signals(request)
@@ -743,7 +792,7 @@ def record_and_check_ban(request: Request, user_email: Optional[str]) -> bool:
 
 def get_user_status(email: Optional[str], request: Optional[Request] = None) -> str:
     clean_email = (email or "").lower().strip()
-    if clean_email == SUPER_ADMIN:
+    if clean_email == SUPER_ADMIN or clean_email in INITIAL_ADMINS:
         return "admin"
 
     if request is not None and record_and_check_ban(request, clean_email):
@@ -1163,6 +1212,7 @@ def status_check(request: Request):
     csrf_token = ensure_csrf_token(request)
     user_email = request.session.get("user_email")
     status = get_user_status(user_email, request)
+    unlimited = is_unlimited_user(user_email, status)
     is_super_admin = bool(user_email and user_email.lower() == SUPER_ADMIN)
     requests_used = 0
     bonus_requests = 0
@@ -1198,9 +1248,10 @@ def status_check(request: Request):
     return {
         "status": status,
         "email": user_email,
+        "unlimited": unlimited,
         "is_super_admin": is_super_admin,
-        "requests_used": requests_used,
-        "daily_limit": FREE_DAILY_LIMIT if user_email else GUEST_DAILY_LIMIT,
+        "requests_used": 0 if unlimited else requests_used,
+        "daily_limit": None if unlimited else (FREE_DAILY_LIMIT if user_email else GUEST_DAILY_LIMIT),
         "bonus_requests": bonus_requests,
         "unread_for_user": unread_for_user,
         "unread_for_admin": unread_for_admin,
@@ -1794,11 +1845,14 @@ async def chat_endpoint(
     user_email = request.session.get("user_email")
     clean_email = (user_email or "").lower().strip()
     client_ip = request.client.host if request.client else "unknown"
-    check_rate_limit(clean_email or client_ip, max_per_minute=25)
-
     status = get_user_status(user_email, request)
+
     if status == "banned":
         raise HTTPException(status_code=403, detail="Доступ заблокирован.")
+
+    unlimited = is_unlimited_user(clean_email, status)
+    if not unlimited:
+        check_rate_limit(clean_email or client_ip, max_per_minute=25)
 
     if not prompt.strip() and not file:
         raise HTTPException(status_code=400, detail="Введите сообщение или прикрепите изображение.")
@@ -1812,7 +1866,7 @@ async def chat_endpoint(
         if file:
             raise HTTPException(status_code=403, detail="Загрузка фото доступна на тарифе VIP.")
         reservation = reserve_guest_request(request)
-    elif status == "free":
+    elif status == "free" and not unlimited:
         if file:
             raise HTTPException(status_code=403, detail="Анализ фото доступен на тарифе VIP.")
         reservation = reserve_free_request(clean_email)
@@ -2987,6 +3041,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
         let isAuthenticated = false;
         let currentUserStatus = 'guest';
         let currentUserEmail = '';
+        let isUnlimitedAccount = false;
         let userTickets = [];
         let activeTicketId = null;
         let isDraftingNewTicket = false;
@@ -4424,6 +4479,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
                 isAuthenticated = !!st.email;
                 currentUserStatus = st.status || 'guest';
                 currentUserEmail = st.email || '';
+                isUnlimitedAccount = !!st.unlimited;
 
                 if (currentUserStatus === 'admin') {
                     document.body.classList.add('role-admin');
@@ -4433,7 +4489,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
                 const limitInfo = document.getElementById('sidebar-limit-info');
                 if (limitInfo) {
-                    if (currentUserStatus === 'vip' || currentUserStatus === 'admin') {
+                    if (isUnlimitedAccount || currentUserStatus === 'vip' || currentUserStatus === 'admin') {
                         limitInfo.textContent = 'Безлимитный доступ';
                     } else {
                         const bonusText = st.bonus_requests ? ` (+${st.bonus_requests} бонус)` : '';
@@ -4514,4 +4570,3 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     </script>
 </body>
 </html>
-"""
